@@ -114,7 +114,7 @@ class TouWriteTests(unittest.TestCase):
         return report
 
     def edit(self, arguments):
-        identity, event = self.store.event("edit")
+        identity, event = self.store.event("edit", short=True)
         for comment in (event["comment"], self.store.comment):
             comment["body"] += f" {arguments}"
         return identity, event
@@ -125,7 +125,7 @@ class TouWriteTests(unittest.TestCase):
         parent, event = self.edit("1:70:off")
         self.assertEqual(approval.decide(self.store, event, REVIEWERS, NOW), "REVISED")
         self.assertEqual(approval.decide(self.store, event, REVIEWERS, NOW), "ALREADY_REVISED")
-        revised, vote = self.store.event()
+        revised, vote = self.store.event(short=True)
         self.assertNotEqual(parent, revised)
         record = self.store.read(approval.proposal_path(DAY, revised))
         previous = self.store.read(approval.proposal_path(DAY, parent))
@@ -143,7 +143,7 @@ class TouWriteTests(unittest.TestCase):
         expected = deepcopy(self.body)
         expected["timeUseSettingItems"][0].update(soc=70, enableGridCharge=False)
         body = self.store.issues[record["issue"]]["body"]
-        self.assertIn(f"/deye edit {DAY} {revised}", body)
+        self.assertIn("/deye edit 1:60:on 2:-:off", body)
         self.assertEqual(json.loads(body.split("~~~json\n")[1].split("\n~~~")[0]), expected)
         readback = {"touAction": "on", "timeUseSettingItems": [
             {**row, "enableSell": False} for row in expected["timeUseSettingItems"]]}

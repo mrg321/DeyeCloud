@@ -53,18 +53,31 @@ class Store:
             issue.update(data)
         return issue
 
-    def event(self, command="approve", actor_id=123):
+    def event(self, command="approve", actor_id=123, *, short=False):
         identity = self.entries[f"approvals/current/{DAY}.json"]["proposal_id"]
         number = self.entries[approval.proposal_path(DAY, identity)]["issue"]
         actor = {"id": actor_id, "login": "reviewer", "type": "User"}
-        self.comment = {"id": 42, "user": actor, "body": f"/deye {command} {DAY} {identity}",
+        body = f"/deye {command}" if short else f"/deye {command} {DAY} {identity}"
+        self.comment = {"id": 42, "user": actor, "body": body,
                         "created_at": NOW.isoformat(), "updated_at": NOW.isoformat(),
                         "issue_url": f"https://api.github.com/repos/test/DeyeCloud-data/issues/{number}"}
-        return identity, {"action": "created", "sender": actor, "issue": {"number": number},
+        return identity, {"action": "created", "sender": actor,
+                          "issue": {"number": number, "title": self.issues[number]["title"]},
                           "comment": self.comment.copy()}
 
 
 class ApprovalTests(unittest.TestCase):
+    def test_short_decisions_are_bound_to_the_registered_issue(self):
+        for command, status in (("approve", "APPROVED"), ("reject", "REJECTED"), ("cancel", "CANCELLED")):
+            with self.subTest(command=command):
+                store = Store()
+                approval.notify(store, DAY, "23:00", NOW, REVIEWERS)
+                _, event = store.event(command, short=True)
+                self.assertIn(f"\n/deye {command}\n", store.issues[1]["body"])
+                wrong_issue = {**event, "issue": {**event["issue"], "number": 2}}
+                self.assertEqual(approval.decide(store, wrong_issue, REVIEWERS, NOW), "UNKNOWN_PROPOSAL")
+                self.assertEqual(approval.decide(store, event, REVIEWERS, NOW), status)
+
     def test_approval_proposal_for_30_contains_only_the_two_night_targets(self):
         store = Store()
         result = store.entries[f"recommendations/{DAY}.json"]["recommendation"]

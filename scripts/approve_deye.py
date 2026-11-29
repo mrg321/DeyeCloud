@@ -1,5 +1,6 @@
 """Record decisions about private Deye recommendations. No inverter client."""
 
+from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
@@ -17,6 +18,8 @@ from deye_control import DeyeControlClient
 
 
 COMMAND = re.compile(r"/deye (approve|reject|cancel) (\d{4}-\d{2}-\d{2}) ([a-f0-9]{64})")
+SHORT_COMMAND = re.compile(r"/deye (approve|reject|cancel|edit)(?: ([^\r\n]+))?")
+ISSUE_TITLE = re.compile(r"Deye · (\d{4}-\d{2}-\d{2}) · ([a-f0-9]{16})")
 PROPOSAL_PATH = re.compile(r"approvals/proposals/(\d{4}-\d{2}-\d{2})/([a-f0-9]{64})\.json")
 DECISIONS = {"approve": "approved", "reject": "rejected", "cancel": "cancelled"}
 UTC = timezone.utc
@@ -32,6 +35,37 @@ def proposal_path(day, identity):
 
 def decision_path(day, identity):
     return f"approvals/decisions/{day}/{identity}.json"
+
+
+def parse_command(body):
+    if match := COMMAND.fullmatch(body):
+        return (*match.groups(), None)
+    if match := EDIT.fullmatch(body):
+        return ("edit", *match.groups())
+    if (match := SHORT_COMMAND.fullmatch(body)) and (match[1] == "edit" or match[2] is None):
+        return (match[1], None, None, match[2])
+    return None
+
+
+def resolve_proposal(store, issue, day, identity):
+    if identity is not None:
+        return day, identity
+    title = ISSUE_TITLE.fullmatch(issue.get("title") or "")
+    if not title:
+        return None
+    day, prefix = title.groups()
+    # The title only narrows the search. The private proposal binds the issue number.
+    matches = []
+    for path in store.entries:
+        if path.startswith(f"approvals/proposals/{day}/{prefix}") and (match := PROPOSAL_PATH.fullmatch(path)):
+            if store.read(path)["issue"] == issue["number"]:
+                matches.append(match.groups())
+    return matches[0] if len(matches) == 1 else None
+
+
+def command_text(payload, identity, command):
+    suffix = "" if payload.get("short_commands") else f" {payload['date']} {identity}"
+    return f"/deye {command}{suffix}"
 
 
 def expiry(day, cutoff):
@@ -95,7 +129,7 @@ def issue_text(payload, identity, report, *, sort_write_keys=True):
         body.insert(12, night_soc_text(result["night_soc"]))
     if payload["actionable"]:
         body += ["Comenta exactamente uno de estos comandos:", "~~~text",
-                 *(f"/deye {command} {payload['date']} {identity}" for command in DECISIONS), "~~~"]
+                 *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
     else:
         body.append("Informe informativo. Esta recomendación no solicita un cambio.")
     return "\n\n".join(body[:12]) + "\n\n" + "\n".join(body[12:])
@@ -218,7 +252,7 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
         lines += ["", "~~~json", json.dumps(payload["write_body"], indent=2,
                                           sort_keys=sort_write_keys), "~~~"]
     if payload["actionable"]:
-        lines += ["", "~~~text", *(f"/deye {command} {payload['date']} {identity}" for command in DECISIONS), "~~~"]
+        lines += ["", "~~~text", *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
         if "revision_inputs" in result:
             lines += edit_instructions(payload, identity)
     return "\n".join(lines)
@@ -227,7 +261,7 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
 def edit_instructions(payload, identity):
     return ["", "Para editar, cambia los valores del ejemplo y publica el comando en un comentario nuevo. "
             "Indica uno o varios periodos con el formato periodo:SOC:on/off. Usa `-` para conservar un valor.",
-            "", "~~~text", f"/deye edit {payload['date']} {identity} 1:60:on 2:-:off", "~~~"]
+            "", "~~~text", f"{command_text(payload, identity, 'edit')} 1:60:on 2:-:off", "~~~"]
 
 
 def revision_issue_text(payload, identity, revision):
@@ -257,7 +291,7 @@ def revision_issue_text(payload, identity, revision):
                   json.dumps(payload["write_body"], indent=2, sort_keys=True), "~~~"]
     else:
         lines += ["", "La aprobación registra la revisión de la simulación. La ejecución está deshabilitada."]
-    lines += ["", "~~~text", *(f"/deye {command} {payload['date']} {identity}" for command in DECISIONS), "~~~"]
+    lines += ["", "~~~text", *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
     return "\n".join(lines + edit_instructions(payload, identity))
 
 
@@ -420,6 +454,7 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
                    "proposed_periods": strategies.get("full", {}).get("periods")}
         if executable:
             payload.update(execution_binding(store, payload, report))
+    payload["short_commands"] = True
     identity = digest(payload)
     if proposal_path(day, identity) in store.entries:
         return "PREVIOUS_PROPOSAL"
@@ -481,7 +516,8 @@ def revise(store, payload, identity, report, record, actor, comment, arguments, 
                         "previous": previous, "revised": metrics},
         }
         revised_report = with_revision(report, revision)
-        revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision)}
+        revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision),
+                   "short_commands": True}
         if revised["execution_enabled"]:
             binding = execution_binding(store, revised, revised_report)
             if any(binding[key] != payload[key] for key in ("installation", "tou_baseline", "battery_baseline")):
@@ -518,16 +554,18 @@ def revise(store, payload, identity, report, record, actor, comment, arguments, 
 def decide(store, event, reviewers, now, *, clock=None):
     original = event["comment"]
     actor = event["sender"]
-    body = original["body"].strip()
-    edit = EDIT.fullmatch(body)
-    match = edit or COMMAND.fullmatch(body)
-    if (not match or event.get("action") != "created" or "pull_request" in event["issue"]
+    parsed = parse_command(original["body"].strip())
+    if (not parsed or event.get("action") != "created" or "pull_request" in event["issue"]
             or actor["id"] not in reviewers or actor["type"] != "User"
             or original["user"]["id"] != actor["id"]):
         return "IGNORED"
-    command, day, identity = ("edit", edit[1], edit[2]) if edit else match.groups()
+    command, day, identity, arguments = parsed
     if type(original.get("id")) is not int or original["id"] <= 0:
         return "INVALID_COMMENT_ID"
+    resolved = resolve_proposal(store, event["issue"], day, identity)
+    if resolved is None:
+        return "UNKNOWN_PROPOSAL"
+    day, identity = resolved
     record = store.read(proposal_path(day, identity))
     if record is None or record["issue"] != event["issue"]["number"]:
         return "UNKNOWN_PROPOSAL"
@@ -536,7 +574,7 @@ def decide(store, event, reviewers, now, *, clock=None):
         return "INVALID_PROPOSAL"
     current = store.read(f"approvals/current/{day}.json") or {}
     if current.get("proposal_id") != identity:
-        if edit:
+        if command == "edit":
             decision = store.read(decision_path(day, identity)) or {}
             if (decision.get("command") in {"edit", "editar"} and decision.get("comment_id") == original["id"]
                     and decision.get("actor_id") == actor["id"]):
@@ -566,8 +604,8 @@ def decide(store, event, reviewers, now, *, clock=None):
         return "ISSUE_CHANGED_OR_CLOSED"
     if created > now or created < datetime.fromisoformat(record["created_at"]).replace(microsecond=0):
         return "INVALID_EVENT_TIME"
-    if edit and max(created, now) < deadline:
-        return revise(store, payload, identity, report, record, actor, comment, edit[3],
+    if command == "edit" and max(created, now) < deadline:
+        return revise(store, payload, identity, report, record, actor, comment, arguments,
                       reviewers, clock or (lambda: now))
     status = "expired" if max(created, now) >= deadline else DECISIONS[command]
     if payload["schema_version"] == 2 and status == "approved":
@@ -591,13 +629,19 @@ def decide(store, event, reviewers, now, *, clock=None):
 def execute_event(factory, event, reviewers, clock, *, client_factory=DeyeControlClient):
     original = event["comment"]
     actor = event["sender"]
-    match = COMMAND.fullmatch(original["body"].strip())
-    if (not match or match[1] != "approve" or event.get("action") != "created"
+    parsed = parse_command(original["body"].strip())
+    if (not parsed or parsed[0] != "approve" or event.get("action") != "created"
             or "pull_request" in event["issue"] or actor["type"] != "User"
             or actor["id"] not in reviewers or original["user"]["id"] != actor["id"]
             or type(original.get("id")) is not int or original["id"] <= 0):
         return "NO_EXECUTABLE_APPROVAL"
-    _, day, identity = match.groups()
+    _, day, identity, _ = parsed
+    if identity is None:
+        with closing(factory()) as store:
+            resolved = resolve_proposal(store, event["issue"], day, identity)
+        if resolved is None:
+            return "NO_EXECUTABLE_APPROVAL"
+        day, identity = resolved
 
     def authorize(store, now):
         record = store.read(proposal_path(day, identity)) or {}

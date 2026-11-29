@@ -88,10 +88,10 @@ sin escribir.
 - El Issue muestra, entre otros datos, el SOC actual y recomendado, sol
   efectivo, producción estimada, consumo, aporte de batería, ahorro,
   confianza y motivo de la recomendación. Cuando hay un cambio aprobable,
-  copia uno de los comandos completos que ya aparecen en el Issue y
-  envíalo en un comentario nuevo. Usa `/deye approve …` para aprobar,
-  `/deye reject …` para rechazar o `/deye cancel …` para cancelar. El comando
-  incluye fecha y huella íntegra de la propuesta.
+  publica un comentario nuevo en el Issue con `/deye approve` para aprobar,
+  `/deye reject` para rechazar o `/deye cancel` para cancelar. El bot identifica
+  la propuesta mediante el registro privado asociado a ese Issue. Los comandos
+  completos con fecha y huella siguen siendo válidos.
 - Los informes que recomiendan mantener la configuración o abstenerse
   generan un Issue informativo. El registro `no_change` cierra el Issue.
   Una propuesta creada después de la hora límite se registra como caducada
@@ -105,7 +105,7 @@ sin escribir.
 ## Caducidad, integridad y recuperación
 
 En una propuesta TOU que incluye el comando de edición, publica un comentario
-nuevo como `/deye edit <fecha> <huella> 1:60:on 3:-:off`. Cada bloque indica
+nuevo como `/deye edit 1:60:on 3:-:off`. Cada bloque indica
 el periodo del 1 al 6, el SOC objetivo en porcentaje entero y la carga de red
 (`on` o `off`). Usa `-` para conservar el valor propuesto de un campo. Los
 horarios y la potencia se toman de la propuesta que estás editando.
@@ -118,7 +118,7 @@ un Issue con identificador nuevo y la misma caducidad. Allí puedes comparar el
 coste, el SOC nocturno y la compra en punta con el plan anterior. Si está
 habilitada la escritura, el Issue incluye el JSON que se enviará a Deye.
 
-Usa `approve`, `reject` o `cancel` con el identificador nuevo. Antes de escribir,
+Usa `/deye approve`, `/deye reject` o `/deye cancel` en el Issue nuevo. Antes de escribir,
 el flujo vuelve a comprobar la configuración del inversor. El registro privado
 `approvals/revisions/<fecha>/<huella>.json` enlaza la revisión con la propuesta
 anterior y la original, y guarda los cambios, la simulación y el comentario.
