@@ -104,6 +104,28 @@ sin escribir.
 
 ## Caducidad, integridad y recuperación
 
+En una propuesta TOU que incluye el comando de edición, publica un comentario
+nuevo como `/deye edit <fecha> <huella> 1:60:on 3:-:off`. Cada bloque indica
+el periodo del 1 al 6, el SOC objetivo en porcentaje entero y la carga de red
+(`on` o `off`). Usa `-` para conservar el valor propuesto de un campo. Los
+horarios y la potencia se toman de la propuesta que estás editando.
+
+El bot repite la simulación con la previsión, el consumo y los escenarios
+originales. Aplica los límites de reserva, el SOC nocturno mínimo, la alineación
+tarifaria y la restricción de carga en punta. Si la edición falla, explica el
+motivo en el Issue y conserva la propuesta vigente. Una edición válida genera
+un Issue con identificador nuevo y la misma caducidad. Allí puedes comparar el
+coste, el SOC nocturno y la compra en punta con el plan anterior. Si está
+habilitada la escritura, el Issue incluye el JSON que se enviará a Deye.
+
+Usa `approve`, `reject` o `cancel` con el identificador nuevo. Antes de escribir,
+el flujo vuelve a comprobar la configuración del inversor. El registro privado
+`approvals/revisions/<fecha>/<huella>.json` enlaza la revisión con la propuesta
+anterior y la original, y guarda los cambios, la simulación y el comentario.
+Tras registrar la revisión como vigente, el bot cierra el Issue anterior con
+un enlace al nuevo. Si falla ese cierre, reejecutar el job del comentario
+completa el cierre.
+
 El worker conserva el contenido aprobado en `approvals/proposals/` y el
 identificador activo por fecha en `approvals/current/`. Verifica el ID del
 comentario y del remitente, vuelve a leer comentario e Issue de GitHub y

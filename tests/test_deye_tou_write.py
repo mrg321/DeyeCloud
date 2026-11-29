@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 from test_approve_deye import DAY, NOW, REVIEWERS, Store, approval
 from deye_client import DeyeClientError
 from deye_write_lock import InverterBusy, InverterLock
+from recommend_deye import settings
 
 
 class TouWriteTests(unittest.TestCase):
@@ -92,6 +93,77 @@ class TouWriteTests(unittest.TestCase):
 
     def audit(self, identity):
         return self.store.read(f"approvals/executions/{DAY}/{identity}.json")
+
+    def start_editable_proposal(self):
+        report = self.store.read(f"recommendations/{DAY}.json")
+        simulation = report["tou_simulation"]
+        simulation["night_soc"] = {
+            "minimum_soc": 30, "current_soc": 55, "proposed_soc": 55,
+            "current_worst_soc": 55, "proposed_worst_soc": 55,
+            "status": "met", "hour": 1, "next_band": "valley",
+        }
+        for row in simulation["strategies"].values():
+            row["night_end_soc"] = 55
+        simulation["revision_inputs"] = {
+            "hours": [{"stamp": f"{DAY}T00:00:00+01:00", "hour": 0, "load": 0, "pv": 0,
+                       "price": 0.1, "band": "valley"}],
+            "stress_hours": [], "initial": 55, "limits": [30, 4, 4], "config": settings(),
+            "night_hours": [0], "checkpoint": 1, "required_soc": 30,
+        }
+        approval.notify(self.store, DAY, "23:00", NOW, REVIEWERS, execution_enabled=True)
+        return report
+
+    def edit(self, arguments):
+        identity, event = self.store.event("edit")
+        for comment in (event["comment"], self.store.comment):
+            comment["body"] += f" {arguments}"
+        return identity, event
+
+    def test_revision_replaces_issue_and_writes_exact_reviewed_body(self):
+        report = self.start_editable_proposal()
+        original = deepcopy(report)
+        parent, event = self.edit("1:70:off")
+        self.assertEqual(approval.decide(self.store, event, REVIEWERS, NOW), "REVISED")
+        self.assertEqual(approval.decide(self.store, event, REVIEWERS, NOW), "ALREADY_REVISED")
+        revised, vote = self.store.event()
+        self.assertNotEqual(parent, revised)
+        record = self.store.read(approval.proposal_path(DAY, revised))
+        previous = self.store.read(approval.proposal_path(DAY, parent))
+        self.assertEqual(record["payload"]["expires_at"], previous["payload"]["expires_at"])
+        old_issue = self.store.issues[previous["issue"]]
+        self.assertEqual(old_issue["state"], "closed")
+        self.assertIn(f"#{record['issue']}", old_issue["body"])
+        revision = self.store.read(approval.revision_path(DAY, revised))
+        self.assertEqual(revision["original_proposal_id"], parent)
+        self.assertAlmostEqual(revision["metrics"]["revised"]["night_end_soc"], 55)
+        self.assertEqual(report, original)
+        self.assertEqual(self.execute(event), "NO_EXECUTABLE_APPROVAL")
+        self.client_factory.assert_not_called()
+        self.assertEqual(approval.decide(self.store, vote, REVIEWERS, NOW), "APPROVED")
+        expected = deepcopy(self.body)
+        expected["timeUseSettingItems"][0].update(soc=70, enableGridCharge=False)
+        body = self.store.issues[record["issue"]]["body"]
+        self.assertIn(f"/deye edit {DAY} {revised}", body)
+        self.assertEqual(json.loads(body.split("~~~json\n")[1].split("\n~~~")[0]), expected)
+        readback = {"touAction": "on", "timeUseSettingItems": [
+            {**row, "enableSell": False} for row in expected["timeUseSettingItems"]]}
+        self.client.read_dynamic_tou_result.side_effect = [self.before, readback]
+        self.assertEqual(self.execute(vote), "VERIFIED")
+        self.client.write_tou.assert_called_once_with(expected)
+
+    def test_unsafe_edit_explains_reserve_failure_and_keeps_original(self):
+        self.start_editable_proposal()
+        parent, event = self.edit("1:20:-")
+        with patch.object(self.store, "_request") as request:
+            request.side_effect = lambda method, path, data=None: (
+                {} if method == "POST" else self.store.request(method, path, data))
+            self.assertEqual(approval.decide(self.store, event, REVIEWERS, NOW), "EDIT_REJECTED")
+            method, path, data = request.call_args.args
+            self.assertEqual((method, path), ("POST", "/issues/1/comments"))
+            self.assertIn("reserva operativa", data["body"])
+        self.assertNotIn(approval.decision_path(DAY, parent), self.store.entries)
+        self.assertEqual(self.store.read(f"approvals/current/{DAY}.json")["proposal_id"], parent)
+        self.assertEqual(self.store.issues[1]["state"], "open")
 
     def test_approval_writes_all_six_periods_and_holds_lock_until_verified(self):
         identity, event, decision = self.vote()

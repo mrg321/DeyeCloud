@@ -10,6 +10,7 @@ import re
 from collect_deye_daily import CollectionError
 from deye_history_quality import MADRID
 from deye_private_store import GitHubPrivateStore, canonical
+from deye_revision import EDIT, REASONS, edit_periods, simulate_revision
 from deye_tou import read_periods
 from deye_tou_write import apply_approved, execution_binding
 from deye_control import DeyeControlClient
@@ -54,6 +55,8 @@ def reviewer_ids(raw):
 
 
 def issue_text(payload, identity, report, *, sort_write_keys=True):
+    if "revision_sha256" in payload:
+        return revision_issue_text(payload, identity, report["revision"])
     if payload["schema_version"] == 2:
         return tou_issue_text(payload, identity, report["tou_simulation"], report["forecast"],
                               sort_write_keys=sort_write_keys)
@@ -216,11 +219,75 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
                                           sort_keys=sort_write_keys), "~~~"]
     if payload["actionable"]:
         lines += ["", "~~~text", *(f"/deye {command} {payload['date']} {identity}" for command in DECISIONS), "~~~"]
+        if "revision_inputs" in result:
+            lines += edit_instructions(payload, identity)
     return "\n".join(lines)
 
 
+def edit_instructions(payload, identity):
+    return ["", "Para editar, cambia los valores del ejemplo y publica el comando en un comentario nuevo. "
+            "Indica uno o varios periodos con el formato periodo:SOC:on/off. Usa `-` para conservar un valor.",
+            "", "~~~text", f"/deye edit {payload['date']} {identity} 1:60:on 2:-:off", "~~~"]
+
+
+def revision_issue_text(payload, identity, revision):
+    lines = [f"**Revisión TOU · {payload['date']}**", "",
+             f"Caduca {payload['expires_at']}. Revisa la propuesta del issue #{revision['parent_issue']}.",
+             "", "| Periodo | Vigente en Deye | Revisado |", "|---|---|---|"]
+
+    def describe(row):
+        charge = "ON" if row["enableGridCharge"] else "OFF"
+        return f"{row['time'][:2]}:{row['time'][2:]} · {row['soc']} % · {charge} · {row['power']} W"
+
+    for index, (current, revised) in enumerate(zip(payload["current_periods"], payload["proposed_periods"]), 1):
+        lines.append(f"| {index} | {describe(current)} | {describe(revised)} |")
+    lines += ["", "| Simulación | Deye | Propuesta anterior | Revisión | Cambio frente a propuesta anterior |",
+              "|---|---:|---:|---:|---:|"]
+    for key, label, unit in (("net_cost_eur", "Coste neto", "€"),
+                             ("night_end_soc", "SOC al final de la noche", "%"),
+                             ("worst_night_soc", "SOC nocturno en el peor escenario", "%"),
+                             ("peak_import_kwh", "Compra en punta", "kWh")):
+        current, previous, revised = (revision["metrics"][name][key]
+                                      for name in ("current", "previous", "revised"))
+        delta_unit = "pp" if unit == "%" else unit
+        lines.append(f"| {label} | {current:.2f} {unit} | {previous:.2f} {unit} | {revised:.2f} {unit} | "
+                     f"{revised - previous:+.2f} {delta_unit} |")
+    if payload["execution_enabled"]:
+        lines += ["", "Aprobar autoriza el envío de este JSON al inversor.", "", "~~~json",
+                  json.dumps(payload["write_body"], indent=2, sort_keys=True), "~~~"]
+    else:
+        lines += ["", "La aprobación registra la revisión de la simulación. La ejecución está deshabilitada."]
+    lines += ["", "~~~text", *(f"/deye {command} {payload['date']} {identity}" for command in DECISIONS), "~~~"]
+    return "\n".join(lines + edit_instructions(payload, identity))
+
+
+def revision_path(day, identity):
+    return f"approvals/revisions/{day}/{identity}.json"
+
+
+def approval_report(store, payload, identity, report):
+    if "revision_sha256" not in payload:
+        return report
+    revision = store.read(revision_path(payload["date"], identity))
+    if (revision is None or digest(revision) != payload["revision_sha256"]
+            or revision["report_sha256"] != payload["report_sha256"]
+            or revision["periods"] != payload["proposed_periods"]):
+        return None
+    return with_revision(report, revision)
+
+
+def with_revision(report, revision):
+    simulation = report["tou_simulation"]
+    strategies = simulation["strategies"]
+    return {**report, "revision": revision, "tou_simulation": {**simulation, "strategies": {
+        **strategies, "full": {**strategies["full"], "periods": revision["periods"]}}}}
+
+
 def issue_body_matches(store, body, payload, identity, report):
-    if body == issue_text(payload, identity, report):
+    expected = issue_text(payload, identity, report)
+    edit_command = f"\n/deye edit {payload['date']} {identity} "
+    legacy = expected.replace(edit_command, f"\n/deye editar {payload['date']} {identity} ")
+    if body in (expected, legacy):
         return True
     if payload.get("execution_enabled") is not True:
         return False
@@ -256,6 +323,35 @@ def terminal(day, identity, status, now, **actor):
 def close_issue(store, number):
     store.verify_private()
     store._request("PATCH", f"/issues/{number}", {"state": "closed"})
+
+
+def close_replaced_issue(store, number, replacement_issue):
+    issue = store._request("GET", f"/issues/{number}")
+    link = f"Propuesta sustituida por #{replacement_issue}."
+    if issue["state"] == "closed" and issue["body"].endswith(link):
+        return
+    body = issue["body"] if issue["body"].endswith(link) else f"{issue['body']}\n\n{link}"
+    store.verify_private()
+    store._request("PATCH", f"/issues/{number}", {"state": "closed", "body": body})
+
+
+def open_proposal_issue(store, day, identity, body, reviewers):
+    title = f"Deye · {day} · {identity[:16]}"
+    # Recover an issue created before a failed or interrupted Git transaction.
+    store.verify_private()
+    candidates = store._request("GET", "/issues?state=all&sort=created&direction=desc&per_page=100")
+    issue = next((item for item in candidates if item.get("title") == title and item.get("body") == body
+                  and item["user"]["login"] == "github-actions[bot]" and item["user"]["type"] == "Bot"), None)
+    if issue is None:
+        users = [store._request("GET", f"/users/{login}") for login in reviewers.values()]
+        if any(user["id"] != reviewer or user["type"] != "User" for reviewer, user in zip(reviewers, users)):
+            raise ValueError("REVIEWER_ID_MISMATCH")
+        store.verify_private()
+        issue = store._request("POST", "/issues", {"title": title, "body": body,
+                                                 "assignees": [user["login"] for user in users]})
+    if {assignee["id"] for assignee in issue["assignees"]} != set(reviewers):
+        raise ValueError("ISSUE_ASSIGNMENT_FAILED")
+    return issue
 
 
 def reconcile_expiry(store, now):
@@ -308,7 +404,8 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
     executable = phase3 is not None and actionable and execution_enabled
     if current.get("report_sha256") == report_hash:
         previous = store.read(proposal_path(day, current["proposal_id"])) or {}
-        if bool(previous.get("payload", {}).get("execution_enabled")) == executable:
+        previous_payload = previous.get("payload", {})
+        if "revision_sha256" in previous_payload or bool(previous_payload.get("execution_enabled")) == executable:
             return "ALREADY_NOTIFIED"
     payload = {"schema_version": 1, "date": day, "report_sha256": report_hash,
                "expires_at": deadline.isoformat(), "current_targets": targets,
@@ -326,23 +423,7 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
     identity = digest(payload)
     if proposal_path(day, identity) in store.entries:
         return "PREVIOUS_PROPOSAL"
-    title = f"Deye · {day} · {identity[:16]}"
-    body = issue_text(payload, identity, report)
-    # Recover an issue created before an interrupted Git commit. Only the Actions bot
-    # and an exact body can match. The retained issue number is checked on every vote.
-    store.verify_private()
-    candidates = store._request("GET", "/issues?state=all&sort=created&direction=desc&per_page=100")
-    issue = next((item for item in candidates if item.get("title") == title and item.get("body") == body
-                  and item["user"]["login"] == "github-actions[bot]" and item["user"]["type"] == "Bot"), None)
-    if issue is None:
-        users = [store._request("GET", f"/users/{login}") for login in reviewers.values()]
-        if any(user["id"] != identity or user["type"] != "User" for identity, user in zip(reviewers, users)):
-            raise ValueError("REVIEWER_ID_MISMATCH")
-        store.verify_private()
-        issue = store._request("POST", "/issues", {"title": title, "body": body,
-                                                 "assignees": [user["login"] for user in users]})
-    if {assignee["id"] for assignee in issue["assignees"]} != set(reviewers):
-        raise ValueError("ISSUE_ASSIGNMENT_FAILED")
+    issue = open_proposal_issue(store, day, identity, issue_text(payload, identity, report), reviewers)
     number = issue["number"]
     changes = {proposal_path(day, identity): {"payload": payload, "issue": number, "created_at": now.isoformat()},
                current_path: {"proposal_id": identity, "report_sha256": report_hash}}
@@ -363,15 +444,88 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
     return "NOTIFIED"
 
 
-def decide(store, event, reviewers, now):
+def revise(store, payload, identity, report, record, actor, comment, arguments, reviewers, clock):
+    day = payload["date"]
+    deadline = datetime.fromisoformat(payload["expires_at"])
+    try:
+        if payload["schema_version"] != 2:
+            raise ValueError("REVISION_INPUTS_UNAVAILABLE")
+        simulation = report["tou_simulation"]
+        periods = edit_periods(payload["proposed_periods"], arguments)
+        if periods == payload["current_periods"]:
+            raise ValueError("UNSAFE_TOU_PLAN")
+        snapshot_day = date.fromisoformat(day) - timedelta(days=1)
+        snapshot = store.read(f"evening/{snapshot_day}.json") or {}
+        latest = store.read("parameters/latest.json")
+        if (tou_preflight(payload, snapshot) != "EXECUTION_DISABLED"
+                or (latest is not None and digest(latest) != payload["snapshot_sha256"])):
+            raise ValueError("TOU_BASELINE_CHANGED")
+        metrics = simulate_revision(simulation.get("revision_inputs"), payload["current_periods"], periods)
+        current, original = (simulation["strategies"][key] for key in ("current", "full"))
+        night = simulation["night_soc"]
+
+        def summarize(row, worst):
+            return {key: row[key] for key in ("net_cost_eur", "night_end_soc", "peak_import_kwh")} | {
+                "worst_night_soc": worst}
+
+        parent = report.get("revision")
+        previous = parent["metrics"]["revised"] if parent else summarize(original, night["proposed_worst_soc"])
+        revision = {
+            "schema_version": 1, "date": day, "report_sha256": payload["report_sha256"],
+            "original_proposal_id": parent["original_proposal_id"] if parent else identity,
+            "parent_proposal_id": identity, "parent_issue": record["issue"],
+            "actor_id": actor["id"], "actor_login": actor["login"],
+            "comment_id": comment["id"], "commented_at": comment["created_at"],
+            "previous_periods": payload["proposed_periods"], "periods": periods,
+            "metrics": {"current": summarize(current, night["current_worst_soc"]),
+                        "previous": previous, "revised": metrics},
+        }
+        revised_report = with_revision(report, revision)
+        revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision)}
+        if revised["execution_enabled"]:
+            binding = execution_binding(store, revised, revised_report)
+            if any(binding[key] != payload[key] for key in ("installation", "tou_baseline", "battery_baseline")):
+                raise ValueError("TOU_BASELINE_CHANGED")
+            revised.update(binding)
+    except ValueError as error:
+        code = str(error)
+        message = REASONS.get(code, "No se pudo validar el plan con los datos de referencia.")
+        store.verify_private()
+        store._request("POST", f"/issues/{record['issue']}/comments", {
+            "body": f"Edición del comentario #{comment['id']} rechazada. {message} La propuesta sigue disponible."})
+        return "EDIT_REJECTED"
+
+    if clock() >= deadline:
+        return "EDIT_EXPIRED"
+    replacement = digest(revised)
+    issue = open_proposal_issue(store, day, replacement, issue_text(revised, replacement, revised_report), reviewers)
+    now = clock()
+    if now >= deadline:
+        close_issue(store, issue["number"])
+        return "EDIT_EXPIRED"
+    store.publish({
+        revision_path(day, replacement): revision,
+        proposal_path(day, replacement): {"payload": revised, "issue": issue["number"], "created_at": now.isoformat()},
+        f"approvals/current/{day}.json": {"proposal_id": replacement, "report_sha256": payload["report_sha256"]},
+        decision_path(day, identity): terminal(day, identity, "superseded", now, issue=record["issue"],
+                                               replacement=replacement, replacement_issue=issue["number"],
+                                               command="edit", comment_id=comment["id"], actor_id=actor["id"]),
+    })
+    close_replaced_issue(store, record["issue"], issue["number"])
+    return "REVISED"
+
+
+def decide(store, event, reviewers, now, *, clock=None):
     original = event["comment"]
     actor = event["sender"]
-    match = COMMAND.fullmatch(original["body"].strip())
+    body = original["body"].strip()
+    edit = EDIT.fullmatch(body)
+    match = edit or COMMAND.fullmatch(body)
     if (not match or event.get("action") != "created" or "pull_request" in event["issue"]
             or actor["id"] not in reviewers or actor["type"] != "User"
             or original["user"]["id"] != actor["id"]):
         return "IGNORED"
-    command, day, identity = match.groups()
+    command, day, identity = ("edit", edit[1], edit[2]) if edit else match.groups()
     if type(original.get("id")) is not int or original["id"] <= 0:
         return "INVALID_COMMENT_ID"
     record = store.read(proposal_path(day, identity))
@@ -382,12 +536,19 @@ def decide(store, event, reviewers, now):
         return "INVALID_PROPOSAL"
     current = store.read(f"approvals/current/{day}.json") or {}
     if current.get("proposal_id") != identity:
+        if edit:
+            decision = store.read(decision_path(day, identity)) or {}
+            if (decision.get("command") in {"edit", "editar"} and decision.get("comment_id") == original["id"]
+                    and decision.get("actor_id") == actor["id"]):
+                close_replaced_issue(store, record["issue"], decision["replacement_issue"])
+                return "ALREADY_REVISED"
         return "SUPERSEDED"
     path = decision_path(day, identity)
     if path in store.entries:
         return "ALREADY_DECIDED"
     comment = store._request("GET", f"/issues/comments/{original['id']}")
-    if (comment["user"]["id"] != actor["id"] or comment["body"] != original["body"]
+    if (comment["user"]["id"] != actor["id"] or comment["user"]["type"] != "User"
+            or comment["body"] != original["body"]
             or comment["created_at"] != comment["updated_at"]
             or not comment["issue_url"].endswith(f"/issues/{record['issue']}")):
         return "COMMENT_CHANGED"
@@ -396,12 +557,18 @@ def decide(store, event, reviewers, now):
     report = store.read(f"recommendations/{day}.json")
     if report is None or digest(report) != payload["report_sha256"]:
         return "REPORT_CHANGED"
+    report = approval_report(store, payload, identity, report)
+    if report is None:
+        return "REVISION_CHANGED"
     issue = store._request("GET", f"/issues/{record['issue']}")
     if (issue["state"] != "open" or issue["title"] != f"Deye · {day} · {identity[:16]}"
             or not issue_body_matches(store, issue["body"], payload, identity, report)):
         return "ISSUE_CHANGED_OR_CLOSED"
     if created > now or created < datetime.fromisoformat(record["created_at"]).replace(microsecond=0):
         return "INVALID_EVENT_TIME"
+    if edit and max(created, now) < deadline:
+        return revise(store, payload, identity, report, record, actor, comment, edit[3],
+                      reviewers, clock or (lambda: now))
     status = "expired" if max(created, now) >= deadline else DECISIONS[command]
     if payload["schema_version"] == 2 and status == "approved":
         snapshot_day = date.fromisoformat(day) - timedelta(days=1)
@@ -460,6 +627,9 @@ def execute_event(factory, event, reviewers, clock, *, client_factory=DeyeContro
         report = store.read(f"recommendations/{day}.json")
         if not report or digest(report) != payload["report_sha256"]:
             return None
+        report = approval_report(store, payload, identity, report)
+        if report is None:
+            return None
         binding = execution_binding(store, payload, report)
         if any(payload.get(key) != value for key, value in binding.items()):
             return None
@@ -499,7 +669,7 @@ def main():
         store = store_from_event()
         try:
             if event_name == "issue_comment":
-                result = decide(store, event, reviewers, now)
+                result = decide(store, event, reviewers, now, clock=lambda: datetime.now(UTC))
             else:
                 if reconcile_expiry(store, now):
                     store.close()

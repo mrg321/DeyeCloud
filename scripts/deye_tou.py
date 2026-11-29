@@ -160,7 +160,7 @@ def tariff_boundaries(hours, config):
 
 
 def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_profiles=(),
-             checkpoint=None, required_soc=None):
+             checkpoint=None, required_soc=None, revision=None):
     """Coordinate search from current, tariff and night-only configurations."""
     scenarios = [hours] + [
         [replace(row, load=row.load * (1 + load * cfg["load_uncertainty"]),
@@ -208,29 +208,41 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
         return {hour for hour in peak_hours if plan[bisect_right(
             [period.hour for period in plan], hour) - 1].grid}
 
-    def eligible(plan):
-        if plan == current:
-            return not must_raise and not must_align
+    def operational_failure(plan):
         if not aligned(plan):
-            return False
+            return "TOU_TARIFF_ALIGNMENT_REQUIRED"
         if any(period.soc < minimum for period in plan):
-            return False
+            return "TOU_TARGET_BELOW_RESERVE"
         if peak_charge_windows(plan) - peak_charge_windows(current):
-            return False
+            return "TOU_NEW_PEAK_GRID_CHARGE"
         outcomes = evaluate(plan)
         # A measured SOC can already be below reserve. Only consider plans
         # that recover it within the first modeled hour without discharging.
         if min(row["minimum_hour_end_soc"] for row in outcomes) + EPS < limits[0]:
-            return False
+            return "TOU_RESERVE_UNREACHABLE"
         if checkpoint is not None:
             if night_hours:
                 last_period = bisect_right([p.hour for p in plan], max(night_hours)) - 1
                 if plan[last_period].soc < night_minimum:
-                    return False
+                    return "TOU_NIGHT_TARGET_TOO_LOW"
             if night_soc(plan) + EPS < required_soc:
-                return False
+                return "TOU_NIGHT_SOC_UNREACHABLE"
+        return None
+
+    if revision is not None:
+        failure = operational_failure(revision)
+        if failure:
+            raise ValueError(failure)
+        return {**evaluate(revision)[0], "worst_night_soc": night_soc(revision)}
+
+    def eligible(plan):
+        if plan == current:
+            return not must_raise and not must_align
+        if operational_failure(plan):
+            return False
         if must_raise or must_align:
             return True
+        outcomes = evaluate(plan)
         savings = [a["objective_eur"] - b["objective_eur"] for a, b in zip(reference, outcomes)]
         avoided = [a["grid_charge_kwh"] - b["grid_charge_kwh"] for a, b in zip(reference, outcomes)]
         invoice_savings = [a["net_cost_eur"] - b["net_cost_eur"] for a, b in zip(reference, outcomes)]

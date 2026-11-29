@@ -1,6 +1,7 @@
 """Forecast and simulate TOU targets from the collector's private read snapshots."""
 
 import argparse
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 from itertools import zip_longest
@@ -838,6 +839,11 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
         decision_reason = ("TOU_TARIFF_ALIGNMENT_REQUIRED" if alignment["proposed_aligned"]
                            else "TOU_TARIFF_ALIGNMENT_UNREACHABLE")
     return {**report, **outcome, "current_soc": soc, "soc_measured_at": measured_at,
+            "revision_inputs": {"hours": [asdict(row) for row in hours],
+                                "stress_hours": [[asdict(row) for row in scenario] for scenario in stress_hours],
+                                "initial": initial, "limits": limits, "config": config,
+                                "night_hours": sorted(night_window(config)),
+                                "checkpoint": checkpoint, "required_soc": required_soc},
             "estimated_midnight_soc": initial, "minimum_soc": limits[0], "issues": issues,
             "horizon": {"start": hours[0].stamp, "hours": len(hours)},
             "confidence": ("medium" if weather.get("confidence") == "medium" and not issues
