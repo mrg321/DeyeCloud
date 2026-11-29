@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 from itertools import zip_longest
 import json
+import logging
 import os
 from pathlib import Path
 from math import ceil
@@ -26,11 +27,16 @@ WEATHER_MODEL = "icon_eu"
 WEATHER_FALLBACK_MODEL = "ecmwf_ifs"
 WEATHER_FIELDS = {"global_tilted_irradiance": "W/m²", "sunshine_duration": "s", "cloud_cover": "%"}
 WEATHER_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError)
+WEATHER_LOG = logging.getLogger("deye.weather")
 TOU_TIMES = ("0000", "0500", "0800", "1300", "1700", "2100")
 ENERGY_FIELDS = ("Consumption", "Production", "ElectricityPurchasing", "GridFeed-in",
                  "ChargingCapacity", "DischargingCapacity")
 PREVIOUS_MINIMUM_NIGHT_SOC = 40
 NIGHT_SOC_KEYS = ("minimum_night_soc_next_non_valley", "minimum_night_soc_next_valley")
+
+
+class WeatherValidationError(ValueError):
+    """Diagnostic constructed from fixed codes and validated response metadata."""
 
 
 def settings(override=None, *, require_installation=False):
@@ -114,9 +120,14 @@ def forecast(day, config, *, get=requests.get):
     for model in (WEATHER_MODEL, WEATHER_FALLBACK_MODEL):
         try:
             models[model] = forecast_with_model(day, config, model, get)
-        except WEATHER_ERRORS:
+        except WEATHER_ERRORS as error:
             models[model] = None
+            reason = str(error) if isinstance(error, WeatherValidationError) else type(error).__name__
+            WEATHER_LOG.debug("date=%s model=%s rejected reason=%s", day, model, reason)
+        else:
+            WEATHER_LOG.debug("date=%s model=%s accepted hours=%d", day, model, len(models[model]["hours"]))
     operational = models[WEATHER_MODEL] or models[WEATHER_FALLBACK_MODEL]
+    WEATHER_LOG.debug("date=%s selected_model=%s", day, operational["model"] if operational else "none")
     if operational is None:
         raise ValueError("INCOMPLETE_OR_FAILED_FORECAST")
     return {**operational, "models": models}
@@ -137,31 +148,43 @@ def forecast_with_model(day, config, model, get):
         "hourly": ",".join(WEATHER_FIELDS), "daily": "daylight_duration",
     })
     if response.status_code != 200:
-        raise ValueError("WEATHER_HTTP_ERROR")
+        raise WeatherValidationError(f"WEATHER_HTTP_ERROR status={response.status_code:d}")
     data = response.json()
     hourly = data["hourly"]
     units = data["hourly_units"]
     if not isinstance(units, dict) or any(units.get(key) != unit for key, unit in WEATHER_FIELDS.items()):
-        raise ValueError("WEATHER_UNITS")
+        invalid = [key for key, unit in WEATHER_FIELDS.items() if not isinstance(units, dict) or units.get(key) != unit]
+        raise WeatherValidationError(f"WEATHER_UNITS fields={','.join(invalid)}")
     if len(set(hourly["time"])) != len(hourly["time"]):
-        raise ValueError("DUPLICATE_WEATHER_HOUR")
+        raise WeatherValidationError("DUPLICATE_WEATHER_HOUR")
     index = {stamp: i for i, stamp in enumerate(hourly["time"])}
     records = []
     for start, end in zip(hours, end_times):
-        gti, sun, cloud = (numeric(hourly[key][index[end if key != "cloud_cover" else start]])
-                           for key in WEATHER_FIELDS)
-        if (gti is None or not 0 <= gti <= 1600 or sun is None or not 0 <= sun <= 3600
-                or cloud is None or not 0 <= cloud <= 100):
-            raise ValueError("INCOMPLETE_WEATHER_HOUR")
+        values = []
+        for key, stamp, maximum in (("global_tilted_irradiance", end, 1600),
+                                    ("sunshine_duration", end, 3600), ("cloud_cover", start, 100)):
+            when = datetime.fromtimestamp(stamp, UTC).isoformat()
+            if stamp not in index:
+                raise WeatherValidationError(f"MISSING_WEATHER_HOUR utc={when}")
+            try:
+                value = numeric(hourly[key][index[stamp]])
+            except (KeyError, TypeError, IndexError):
+                raise WeatherValidationError(f"INCOMPLETE_WEATHER_SERIES field={key} utc={when}") from None
+            if value is None or not 0 <= value <= maximum:
+                raise WeatherValidationError(f"INCOMPLETE_WEATHER_HOUR field={key} utc={when}")
+            values.append(value)
+        gti, sun, cloud = values
         records.append({"hour": datetime.fromtimestamp(start, MADRID).isoformat(),
                         "irradiation_kwh_m2": gti / 1000, "sunshine_seconds": sun,
                         "cloud_cover_pct": cloud,
                         "pv_kwh": gti / 1000 * config["pv_kwp"] * (1 - config["pv_losses"])})
     civil_day = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
     daily = data["daily"]
+    if civil_day not in daily["time"]:
+        raise WeatherValidationError("MISSING_DAYLIGHT_DATE")
     daylight = numeric(daily["daylight_duration"][daily["time"].index(civil_day)])
     if data["daily_units"]["daylight_duration"] != "s" or daylight is None or not 0 <= daylight <= 86400:
-        raise ValueError("INVALID_DAYLIGHT")
+        raise WeatherValidationError("INVALID_DAYLIGHT")
     return {"source": "Open-Meteo", "model": model, "daylight_hours": daylight / 3600,
             "sunshine_hours": sum(row["sunshine_seconds"] for row in records) / 3600,
             "irradiation_kwh_m2": sum(row["irradiation_kwh_m2"] for row in records),
@@ -926,6 +949,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="Compute without publishing a private report.")
     args = parser.parse_args(argv)
+    if os.environ.get("DEYE_WEATHER_DEBUG") == "true":
+        logging.basicConfig(format="%(name)s %(levelname)s %(message)s")
+        WEATHER_LOG.setLevel(logging.DEBUG)
     dry_run = args.dry_run or os.environ.get("DEYE_RECOMMENDATION_DRY_RUN") == "true"
     recalculate = os.environ.get("DEYE_RECALCULATE_RECOMMENDATION") == "true"
     start = monotonic()

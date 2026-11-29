@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import logging
 from pathlib import Path
 import re
 import sys
@@ -266,6 +267,7 @@ class CollectorTests(Offline):
                     {"key": key, "value": value, "unit": unit}]}]}, [key], "2026-10-25", "Europe/Madrid")
 
     def test_no_output_or_network_without_explicit_enable_and_failure_logs_are_fixed(self):
+        self.addCleanup(logging.disable, logging.root.manager.disable)
         with patch.dict("os.environ", {}, clear=True), patch.object(collector, "GitHubPrivateStore") as store:
             out = io.StringIO()
             with redirect_stdout(out):
@@ -425,7 +427,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(recommendation["env"]),
                          {"DEYE_RECOMMENDATION_ENABLED", "DEYE_RECOMMENDATION_DRY_RUN",
                           "DEYE_RECALCULATE_RECOMMENDATION", "DEYE_APPROVAL_ENABLED",
-                          "DEYE_DATA_REPOSITORY", "DEYE_DATA_TOKEN"})
+                          "DEYE_DATA_REPOSITORY", "DEYE_DATA_TOKEN", "DEYE_WEATHER_DEBUG"})
         sync = next(step for step in job["steps"] if "scripts/sync_deye_private.py" in step.get("run", ""))
         self.assertIn("!inputs.recommendation_dry_run", sync["if"])
         self.assertLess(job["steps"].index(sync), job["steps"].index(recommendation))

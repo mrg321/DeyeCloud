@@ -99,6 +99,7 @@
           "run": "python -B scripts/recommend_deye.py",
           "env": {
             "DEYE_RECOMMENDATION_ENABLED": "${{ vars.DEYE_RECOMMENDATION_ENABLED }}",
+            "DEYE_WEATHER_DEBUG": "true",
             "DEYE_RECOMMENDATION_DRY_RUN": "${{ inputs.recommendation_dry_run }}",
             "DEYE_RECALCULATE_RECOMMENDATION": "${{ inputs.recalculate_recommendation }}",
             "DEYE_APPROVAL_ENABLED": "${{ vars.DEYE_APPROVAL_ENABLED }}",

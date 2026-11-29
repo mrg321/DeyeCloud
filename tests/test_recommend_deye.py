@@ -296,12 +296,28 @@ class ReadOnlyRecommendationTests(unittest.TestCase):
                 get.reset_mock()
                 get.side_effect = [Mock(status_code=200, **{"json.return_value": data}),
                                    Mock(status_code=200, **{"json.return_value": fallback_data})]
-                fallback = forecast(day, settings(), get=get)
+                with self.assertLogs("deye.weather", level="DEBUG") as debug:
+                    fallback = forecast(day, settings(), get=get)
+                self.assertIn("model=icon_eu rejected reason=INCOMPLETE_WEATHER_HOUR field=sunshine_duration",
+                              debug.output[0])
+                self.assertIn("selected_model=ecmwf_ifs", debug.output[-1])
                 self.assertEqual([call.kwargs["params"]["models"] for call in get.call_args_list],
                                  ["icon_eu", "ecmwf_ifs"])
                 self.assertEqual(fallback["model"], "ecmwf_ifs")
                 self.assertIsNone(fallback["models"]["icon_eu"])
                 self.assertEqual(fallback["sunshine_hours"], count / 4)
+
+    def test_forecast_debug_reports_http_and_network_errors_without_raw_details(self):
+        response = Mock(status_code=429)
+        get = Mock(side_effect=[response, requests.ConnectionError("private URL and coordinates")])
+        with self.assertLogs("deye.weather", level="DEBUG") as debug:
+            with self.assertRaisesRegex(ValueError, "INCOMPLETE_OR_FAILED_FORECAST"):
+                forecast(TARGET, settings(), get=get)
+        self.assertIn("model=icon_eu rejected reason=WEATHER_HTTP_ERROR status=429", debug.output[0])
+        self.assertIn("model=ecmwf_ifs rejected reason=ConnectionError", debug.output[1])
+        self.assertIn("selected_model=none", debug.output[2])
+        self.assertNotIn("private URL", "\n".join(debug.output))
+        response.json.assert_not_called()
 
     def test_household_power_and_daily_consumption_not_grid_import(self):
         day = TARGET - timedelta(days=2)
