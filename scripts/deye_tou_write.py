@@ -126,9 +126,7 @@ def apply_approved(factory, client_factory, day, identity, authorize, clock):
         with InverterLock(factory, serial, clock, execution_path=path) as lock:
             with client_factory() as client:
                 client.ensure_authenticated()
-                observed = without_verified_sell(read_dynamic_tou(client, serial))
-                if tou_differences(payload["tou_baseline"], observed):
-                    raise ValueError("TOU_CHANGED_SINCE_APPROVAL")
+                without_verified_sell(read_dynamic_tou(client, serial))
                 check_inverter(client, installation, payload["battery_baseline"], clock())
                 def recheck_approval(store):
                     if authorize(store, clock()) != payload:

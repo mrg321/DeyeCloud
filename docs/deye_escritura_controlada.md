@@ -117,7 +117,9 @@ El ejecutor comprueba la vigencia de la propuesta y del comentario. Valida
 los seis tramos ordenados, los límites de SOC y que la recomendación siga
 coincidiendo con la huella aprobada. Bajo el bloqueo comprueba el inversor
 conectado, el SOC reciente, la configuración de batería y la lectura
-dinámica TOU. Preserva los campos ajenos al plan y omite `enableSell`
+dinámica TOU. Aplica los seis tramos aprobados aunque la lectura difiera de
+la instantánea usada para la propuesta. Esto puede sobrescribir ajustes
+manuales en los campos incluidos en el cuerpo aprobado. Omite `enableSell`
 cuando la lectura dinámica confirma que está desactivado en los seis
 tramos. Si falta esa confirmación, se detiene antes de escribir.
 

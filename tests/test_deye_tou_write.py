@@ -236,13 +236,12 @@ class TouWriteTests(unittest.TestCase):
             with InverterLock(lambda: self.store, "ANOTHER-INVERTER", lambda: NOW):
                 pass
 
-    def test_changed_configuration_aborts_before_submission_and_unlocks(self):
+    def test_changed_tou_settings_allow_the_approved_schedule_to_be_applied(self):
         identity, event, _ = self.vote()
         self.before["timeUseSettingItems"][5]["soc"] += 1
-        with self.assertRaisesRegex(ValueError, "TOU_CHANGED_SINCE_APPROVAL"):
-            self.execute(event)
+        self.assertEqual(self.execute(event), "VERIFIED")
         self.assertFalse(self.audit(identity)["locked"])
-        self.client.write_tou.assert_not_called()
+        self.client.write_tou.assert_called_once_with(self.body)
 
     def test_rejected_lock_commit_never_touches_inverter(self):
         _, event, _ = self.vote()
