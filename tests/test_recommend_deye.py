@@ -272,49 +272,49 @@ class ReadOnlyRecommendationTests(unittest.TestCase):
                 get = Mock(return_value=Mock(status_code=200, **{"json.return_value": data}))
                 result = forecast(day, settings(), get=get)
                 self.assertEqual([call.kwargs["params"]["models"] for call in get.call_args_list],
-                                 ["icon_eu", "ecmwf_ifs"])
-                self.assertEqual(result["model"], "icon_eu")
+                                 ["ecmwf_ifs", "icon_eu"])
+                self.assertEqual(result["model"], "ecmwf_ifs")
                 self.assertEqual(result["models"]["ecmwf_ifs"]["model"], "ecmwf_ifs")
-                self.assertEqual(result["models"]["icon_eu"]["pv_kwh"], result["pv_kwh"])
+                self.assertEqual(result["models"]["icon_eu"]["model"], "icon_eu")
+                self.assertEqual(result["models"]["ecmwf_ifs"]["pv_kwh"], result["pv_kwh"])
                 self.assertEqual(len(result["hours"]), count)
                 self.assertEqual(len({row["hour"] for row in result["hours"]}), count)
                 self.assertEqual(result["daylight_hours"], 12)
                 self.assertEqual(result["sunshine_hours"], count / 2)
                 self.assertAlmostEqual(result["irradiation_kwh_m2"], count * 0.2)
                 self.assertLess(get.call_args.kwargs["params"]["start_date"], str(day))
-                fallback_data = {**data, "hourly": {**data["hourly"],
+                valid_data = {**data, "hourly": {**data["hourly"],
                                                    "sunshine_duration": [900] * len(gti)}}
                 data["hourly"]["sunshine_duration"][-1] = None
-                get.side_effect = [Mock(status_code=200, **{"json.return_value": fallback_data}),
+                get.side_effect = [Mock(status_code=200, **{"json.return_value": valid_data}),
                                    Mock(status_code=200, **{"json.return_value": data})]
                 primary_only = forecast(day, settings(), get=get)
-                self.assertEqual(primary_only["model"], "icon_eu")
-                self.assertIsNone(primary_only["models"]["ecmwf_ifs"])
-                get.side_effect = None
-                with self.assertRaises(ValueError):
-                    forecast(day, settings(), get=get)
+                self.assertEqual(primary_only["model"], "ecmwf_ifs")
+                self.assertIsNone(primary_only["models"]["icon_eu"])
                 get.reset_mock()
                 get.side_effect = [Mock(status_code=200, **{"json.return_value": data}),
-                                   Mock(status_code=200, **{"json.return_value": fallback_data})]
+                                   Mock(status_code=200, **{"json.return_value": valid_data})]
                 with self.assertLogs("deye.weather", level="DEBUG") as debug:
-                    fallback = forecast(day, settings(), get=get)
-                self.assertIn("model=icon_eu rejected reason=INCOMPLETE_WEATHER_HOUR field=sunshine_duration",
+                    comparison_only = forecast(day, settings(), get=get)
+                self.assertIn("model=ecmwf_ifs rejected reason=INCOMPLETE_WEATHER_HOUR field=sunshine_duration",
                               debug.output[0])
-                self.assertIn("selected_model=ecmwf_ifs", debug.output[-1])
+                self.assertIn("selected_model=none", debug.output[-1])
                 self.assertEqual([call.kwargs["params"]["models"] for call in get.call_args_list],
-                                 ["icon_eu", "ecmwf_ifs"])
-                self.assertEqual(fallback["model"], "ecmwf_ifs")
-                self.assertIsNone(fallback["models"]["icon_eu"])
-                self.assertEqual(fallback["sunshine_hours"], count / 4)
+                                 ["ecmwf_ifs", "icon_eu"])
+                self.assertIsNone(comparison_only["model"])
+                self.assertEqual(comparison_only["confidence"], "unavailable")
+                self.assertIsNone(comparison_only["models"]["ecmwf_ifs"])
+                self.assertNotIn("hours", comparison_only)
+                self.assertEqual(comparison_only["models"]["icon_eu"]["sunshine_hours"], count / 4)
 
     def test_forecast_debug_reports_http_and_network_errors_without_raw_details(self):
         response = Mock(status_code=429)
         get = Mock(side_effect=[response, requests.ConnectionError("private URL and coordinates")])
         with self.assertLogs("deye.weather", level="DEBUG") as debug:
-            with self.assertRaisesRegex(ValueError, "INCOMPLETE_OR_FAILED_FORECAST"):
-                forecast(TARGET, settings(), get=get)
-        self.assertIn("model=icon_eu rejected reason=WEATHER_HTTP_ERROR status=429", debug.output[0])
-        self.assertIn("model=ecmwf_ifs rejected reason=ConnectionError", debug.output[1])
+            result = forecast(TARGET, settings(), get=get)
+        self.assertEqual(result["issues"], ["INCOMPLETE_OR_FAILED_FORECAST"])
+        self.assertIn("model=ecmwf_ifs rejected reason=WEATHER_HTTP_ERROR status=429", debug.output[0])
+        self.assertIn("model=icon_eu rejected reason=ConnectionError", debug.output[1])
         self.assertIn("selected_model=none", debug.output[2])
         self.assertNotIn("private URL", "\n".join(debug.output))
         response.json.assert_not_called()

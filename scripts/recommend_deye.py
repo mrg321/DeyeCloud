@@ -23,8 +23,8 @@ from deye_tou import Hour, comparison, hourly_steps, model_limits, read_periods,
 
 UTC = timezone.utc
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
-WEATHER_MODEL = "icon_eu"
-WEATHER_FALLBACK_MODEL = "ecmwf_ifs"
+WEATHER_MODEL = "ecmwf_ifs"
+WEATHER_COMPARISON_MODEL = "icon_eu"
 WEATHER_FIELDS = {"global_tilted_irradiance": "W/m²", "sunshine_duration": "s", "cloud_cover": "%"}
 WEATHER_ERRORS = (requests.RequestException, ValueError, KeyError, TypeError, IndexError)
 WEATHER_LOG = logging.getLogger("deye.weather")
@@ -115,21 +115,26 @@ def hour_starts(day):
     return range(*day_bounds(day), 3600)
 
 
+def unavailable_forecast(config, models):
+    return {"source": "Open-Meteo", "model": None, "confidence": "unavailable",
+            "issues": ["INCOMPLETE_OR_FAILED_FORECAST"], "models": models,
+            "pv_model": {"pv_losses": config["pv_losses"]}}
+
+
 def forecast(day, config, *, get=requests.get):
-    models = {}
-    for model in (WEATHER_MODEL, WEATHER_FALLBACK_MODEL):
+    models = dict.fromkeys((WEATHER_MODEL, WEATHER_COMPARISON_MODEL))
+    for model in models:
         try:
             models[model] = forecast_with_model(day, config, model, get)
         except WEATHER_ERRORS as error:
-            models[model] = None
             reason = str(error) if isinstance(error, WeatherValidationError) else type(error).__name__
             WEATHER_LOG.debug("date=%s model=%s rejected reason=%s", day, model, reason)
         else:
             WEATHER_LOG.debug("date=%s model=%s accepted hours=%d", day, model, len(models[model]["hours"]))
-    operational = models[WEATHER_MODEL] or models[WEATHER_FALLBACK_MODEL]
+    operational = models[WEATHER_MODEL]
     WEATHER_LOG.debug("date=%s selected_model=%s", day, operational["model"] if operational else "none")
     if operational is None:
-        raise ValueError("INCOMPLETE_OR_FAILED_FORECAST")
+        return unavailable_forecast(config, models)
     return {**operational, "models": models}
 
 
@@ -912,10 +917,7 @@ def run(store, now, *, dry_run=False, recalculate=False, fetch=forecast):
     try:
         weather = dict(fetch(target, config))
     except WEATHER_ERRORS:
-        weather = {"source": "Open-Meteo", "model": None, "confidence": "unavailable",
-                   "issues": ["INCOMPLETE_OR_FAILED_FORECAST"],
-                   "models": dict.fromkeys((WEATHER_MODEL, WEATHER_FALLBACK_MODEL)),
-                   "pv_model": {"pv_losses": config["pv_losses"]}}
+        weather = unavailable_forecast(config, dict.fromkeys((WEATHER_MODEL, WEATHER_COMPARISON_MODEL)))
     weather.update({"queried_at": now.astimezone(MADRID).isoformat(), "forecast_date": str(target)})
     result = {"schema_version": 1, "date": str(target), "timezone": "Europe/Madrid",
               "settings_sha256": hashlib.sha256(canonical(config)).hexdigest(),

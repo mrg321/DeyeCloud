@@ -127,7 +127,7 @@ para evaluarlo. El TOU actual se simula como referencia aunque supere el 80 %.
   horario no valida el comportamiento exacto del firmware instalado.
   [Manual Deye SUN-SG05LP1-EU](https://www.deyeinverter.com/deyeinverter/2024/02/03/instructions_sun-3.6-8k-sg05lp1-eu_240203_en.pdf).
 
-- **Open-Meteo** aporta la previsión operativa con **ICON-EU** (`models=icon_eu`).
+- **Open-Meteo** aporta la previsión operativa con **ECMWF IFS** (`models=ecmwf_ifs`).
   El informe registra el modelo en `forecast.model`. La
   radiación sobre el plano inclinado y el sol efectivo corresponden a la hora
   anterior al sello. La nubosidad se toma al comienzo del intervalo. La duración
@@ -135,10 +135,11 @@ para evaluarlo. El TOU actual se simula como referencia aunque supere el 80 %.
   convierten a Madrid y conservan el offset en días de 23 o 25 horas. La duración
   astronómica diaria UTC corresponde a la misma jornada solar en Madrid.
   [Documentación de Open-Meteo](https://open-meteo.com/en/docs).
-- **ECMWF IFS** (`ecmwf_ifs`) se calcula en cada previsión y se usa en la
-  simulación si ICON-EU falla o devuelve datos incompletos. El JSON privado
-  guarda ambos resultados en `forecast.models` y el modelo operativo en
-  `forecast.model`. Si fallan ambos, la previsión queda como no disponible.
+- **ICON-EU** (`icon_eu`) se consulta en cada previsión para comparar resultados.
+  El JSON privado guarda ambos resultados en `forecast.models` y el modelo
+  operativo en `forecast.model`. Si ECMWF IFS falla o devuelve datos incompletos,
+  la previsión operativa queda como no disponible y el resultado de ICON-EU
+  sigue disponible para consulta si la petición tuvo éxito.
   Los issues muestran las horas solares pico equivalentes de ambos modelos,
   el porcentaje de pérdidas y el modelo operativo. Para
   comparar ambos modelos, consulta Single Runs por separado con `models=icon_eu`
