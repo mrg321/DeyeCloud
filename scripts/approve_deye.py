@@ -127,6 +127,8 @@ def issue_text(payload, identity, report, *, sort_write_keys=True):
                     f"**Mínimo nocturno permitido:** {value(result, 'minimum_allowed_soc', ' %')}.")
     if "night_soc" in result:
         body.insert(12, night_soc_text(result["night_soc"]))
+    if "first_tariff_periods" in result:
+        body[12:12] = first_tariff_periods_text(result["first_tariff_periods"])
     if payload["actionable"]:
         body += ["Comenta exactamente uno de estos comandos:", "~~~text",
                  *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
@@ -185,6 +187,25 @@ def night_soc_text(night):
     return message
 
 
+def first_tariff_periods_text(summary):
+    lines = []
+    for band, label in (("flat", "llano"), ("peak", "punta")):
+        period = summary.get(band)
+        if period:
+            lines.append(f"**Primer tramo {label} ({period['start']:02d}:00–{period['end']:02d}:00):** "
+                         f"consumo previsto {period['load_kwh']:.2f} kWh · "
+                         f"generación FV prevista {period['pv_kwh']:.2f} kWh.")
+    if "flat_start_soc" in summary:
+        lines.append(f"**SOC teórico al inicio del primer llano:** {summary['flat_start_soc']:.1f} % "
+                     "para cubrir ese tramo, incluida la reserva de batería.")
+    if "peak_extra_soc" in summary:
+        extra = summary["peak_extra_soc"]
+        total = summary["flat_start_soc"] + extra
+        lines.append(f"**SOC adicional al inicio del primer llano para cubrir también el primer punta:** "
+                     f"+{extra:.1f} puntos porcentuales ({total:.1f} % en total).")
+    return ["", *lines, ""] if lines else []
+
+
 def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True):
     execution = payload.get("execution_enabled") is True
     title = "Aplicación TOU" if execution else "Simulación TOU"
@@ -195,6 +216,7 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
              f"Caduca {payload['expires_at']} · confianza {result['confidence']}"]
     if "night_soc" in result:
         lines += ["", night_soc_text(result["night_soc"])]
+    lines += first_tariff_periods_text(result.get("first_tariff_periods", {}))
     strategies = result.get("strategies")
     if strategies:
         lines += ["", f"SOC medido {result['current_soc']:.1f} % · "
@@ -266,8 +288,9 @@ def edit_instructions(payload, identity):
 
 def revision_issue_text(payload, identity, revision):
     lines = [f"**Revisión TOU · {payload['date']}**", "",
-             f"Caduca {payload['expires_at']}. Revisa la propuesta del issue #{revision['parent_issue']}.",
-             "", "| Periodo | Vigente en Deye | Revisado |", "|---|---|---|"]
+             f"Caduca {payload['expires_at']}. Revisa la propuesta del issue #{revision['parent_issue']}."]
+    lines += first_tariff_periods_text(revision.get("first_tariff_periods", {}))
+    lines += ["", "| Periodo | Vigente en Deye | Revisado |", "|---|---|---|"]
 
     def describe(row):
         charge = "ON" if row["enableGridCharge"] else "OFF"
@@ -515,6 +538,8 @@ def revise(store, payload, identity, report, record, actor, comment, arguments, 
             "metrics": {"current": summarize(current, night["current_worst_soc"]),
                         "previous": previous, "revised": metrics},
         }
+        if "first_tariff_periods" in simulation:
+            revision["first_tariff_periods"] = simulation["first_tariff_periods"]
         revised_report = with_revision(report, revision)
         revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision),
                    "short_commands": True}

@@ -413,6 +413,42 @@ def import_price(hour, kind, config):
     return config["prices"][tariff_band(hour, kind, config)]
 
 
+def first_tariff_periods(hours, config, floor, charge_kw):
+    """Estimate the initial energy needed above the battery reserve, without grid charging."""
+    summary = {}
+    for band in ("flat", "peak"):
+        start = next((row.hour for row in hours if row.band == band), None)
+        if start is None:
+            continue
+        end = next((end for first, end, name in config["weekday_periods"]
+                    if name == band and first <= start < end))
+        rows = [row for row in hours if start <= row.hour < end]
+        summary[band] = {"start": start, "end": end, "load_kwh": sum(row.load for row in rows),
+                         "pv_kwh": sum(row.pv for row in rows)}
+
+    if "flat" in summary:
+        start, end = summary["flat"]["start"], summary["flat"]["end"]
+
+        def required_soc(stop):
+            required = 0.
+            for row in reversed(hours):
+                if start <= row.hour < stop:
+                    for share, fraction, _ in reversed(list(hourly_steps(row.load_shares))):
+                        net = row.load * share - row.pv * fraction
+                        if net > 0:
+                            required += net / config["discharge_efficiency"]
+                        else:
+                            stored = min(-net, charge_kw * row.duration * fraction) * config["charge_efficiency"]
+                            required = max(0., required - stored)
+            return floor + 100 * required / config["battery_usable_kwh"]
+
+        summary["flat_start_soc"] = required_soc(end)
+        peak = summary.get("peak")
+        if peak and peak["start"] >= end:
+            summary["peak_extra_soc"] = required_soc(peak["end"]) - summary["flat_start_soc"]
+    return summary
+
+
 def night_soc_limits(snapshot, config, configured_minimum):
     """Use live protections as additional bounds, with explicit TOU/BMS confirmation for lower targets."""
     battery = snapshot.get("parameters", {}).get("deye_read_battery_settings") or {}
@@ -545,6 +581,13 @@ def recommendation(target, now, weather, selected, snapshot, config):
         report["explanation"] = "Datos insuficientes o inconsistentes. Se descarta proponer un cambio de SOC."
         return report
     pv = [row["pv_kwh"] for row in weather["hours"]]
+    forecast_hours = [
+        Hour("", hour, demand, solar, import_price(hour, kind, config), tariff_band(hour, kind, config),
+             load_shares=profile.shares(hour))
+        for hour, demand, solar in zip(hours, load, pv)
+    ]
+    report["first_tariff_periods"] = first_tariff_periods(
+        forecast_hours, config, config["reserve_soc"], config["battery_kw"])
     # Estimate discharge until midnight from historical demand, power and reserve.
     local = datetime.fromisoformat(soc_time).astimezone(MADRID)
     available = max(0, soc - config["reserve_soc"]) / 100 * config["battery_usable_kwh"]
@@ -790,6 +833,7 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
             raise ValueError("INSUFFICIENT_HOUSEHOLD_PROFILES")
         profile, stress_profiles = consumption_profiles(selected)
         hours = tou_hours(target, profile, weather, config)
+        tariff_summary = first_tariff_periods(hours, config, limits[0], limits[1])
         stress_hours = [tou_hours(target, stress, weather, config) for stress in stress_profiles]
     except (ValueError, TypeError, KeyError) as error:
         return {**report, "decision_reason": str(error)}
@@ -867,6 +911,7 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
         decision_reason = ("TOU_TARIFF_ALIGNMENT_REQUIRED" if alignment["proposed_aligned"]
                            else "TOU_TARIFF_ALIGNMENT_UNREACHABLE")
     return {**report, **outcome, "current_soc": soc, "soc_measured_at": measured_at,
+            "first_tariff_periods": tariff_summary,
             "revision_inputs": {"hours": [asdict(row) for row in hours],
                                 "stress_hours": [[asdict(row) for row in scenario] for scenario in stress_hours],
                                 "initial": initial, "limits": limits, "config": config,
