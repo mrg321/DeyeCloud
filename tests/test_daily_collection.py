@@ -433,8 +433,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(job["steps"].index(sync), job["steps"].index(recommendation))
         private = json.loads((Path(__file__).resolve().parents[1]
                               / "config/deye-approval.workflow.example.json").read_text())
-        for name in re.findall(r"(?:vars|secrets)\.(DEYE_[A-Z_]+)", json.dumps(private)):
-            self.assertIn(name, sync["env"])
+        private_settings = set(re.findall(r"(?:vars|secrets)\.(DEYE_[A-Z_]+)", json.dumps(private)))
+        self.assertLessEqual(private_settings, sync["env"].keys())
         self.assertIn("DEYE_AUTOMATION_ENABLED", job["if"])
         self.assertIn("default_branch", job["if"])
         for step in job["steps"]:

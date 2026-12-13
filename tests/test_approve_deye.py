@@ -43,11 +43,14 @@ class Store:
         if (method, path) == ("POST", "/issues"):
             number = len(self.issues) + 1
             issue = {**data, "number": number, "state": "open",
+                     "created_at": NOW.isoformat(),
                      "user": {"login": "github-actions[bot]", "type": "Bot"}, "assignees": [{"id": 123}]}
             self.issues[number] = issue
             return issue
         if path == "/issues/comments/42":
             return self.comment
+        if "/comments?" in path:
+            return [self.comment] if self.comment else []
         issue = self.issues[int(path.rsplit("/", 1)[1])]
         if method == "PATCH":
             issue.update(data)
@@ -133,7 +136,21 @@ class ApprovalTests(unittest.TestCase):
         store.sync_approval_workflow.assert_called_once()
         calls = store.sync_approval_variables.call_args_list
         self.assertEqual(calls[1].args[0]["DEYE_APPROVAL_CUTOFF"], "23:00")
+        self.assertEqual(calls[1].args[0]["DEYE_AUTO_APPLY_CRON_JOB_ID"], "0")
         self.assertEqual(calls[-1].args[0], {"DEYE_TOU_WRITE_ENABLED": "true", "DEYE_APPROVAL_ENABLED": "true"})
+
+    def test_sync_copies_cron_job_id_and_api_key_from_source(self):
+        env = {name: "fake-value" for name in private_sync.SECRET_NAMES}
+        env.update(DEYE_AUTO_APPLY_CRON_JOB_ID="42", DEYE_CRON_JOB_API_KEY="fake-cron-key")
+        with (patch.object(private_sync, "GitHubPrivateStore") as factory,
+              patch.object(private_sync.subprocess, "run", return_value=Mock(returncode=0)) as run):
+            private_sync.sync("test/DeyeCloud-data", "test/DeyeCloud", "installer", env)
+        self.assertEqual(run.call_args.args[0],
+                         ["gh", "secret", "set", "DEYE_CRON_JOB_API_KEY", "--repo", "test/DeyeCloud-data"])
+        self.assertEqual(run.call_args.kwargs["input"], b"fake-cron-key")
+        variables = factory.return_value.sync_approval_variables.call_args_list[1].args[0]
+        self.assertEqual(variables["DEYE_AUTO_APPLY_CRON_JOB_ID"], "42")
+        self.assertNotIn("DEYE_CRON_JOB_API_KEY", variables)
 
     def test_sync_failure_stops_before_installing_or_enabling(self):
         env = {name: "fake-value" for name in private_sync.SECRET_NAMES}
@@ -279,10 +296,12 @@ class ApprovalTests(unittest.TestCase):
             self.assertEqual(recommendation.main(["--dry-run"]), 0)
         store.return_value.dispatch_approval.assert_not_called()
 
-    def test_workflow_has_only_event_triggers_and_narrow_permissions(self):
+    def test_workflow_has_one_shot_dispatch_and_narrow_permissions(self):
         workflow = json.loads((ROOT / "config/deye-approval.workflow.example.json").read_text())
-        self.assertEqual(workflow["on"], {"repository_dispatch": {"types": ["deye-recommendation"]},
-                                          "issue_comment": {"types": ["created"]}})
+        self.assertEqual(workflow["on"], {
+            "repository_dispatch": {"types": ["deye-recommendation", "deye-auto-apply"]},
+            "issue_comment": {"types": ["created"]},
+        })
         job = workflow["jobs"]["approval"]
         self.assertEqual(job["permissions"], {"contents": "write", "issues": "write"})
         self.assertLessEqual(job["timeout-minutes"], 15)
@@ -292,8 +311,9 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(checkout["with"], {"repository": "mrg321/DeyeCloud",
                                             "ref": "refs/heads/main", "persist-credentials": False})
         approval_step, write_step = job["steps"][-2:]
-        self.assertNotIn("secrets.", json.dumps(approval_step))
-        self.assertIn("github.event_name == 'issue_comment'", write_step["if"])
+        self.assertNotIn("secrets.DEYE_APP", json.dumps(approval_step))
+        self.assertEqual(approval_step["if"], "${{ github.event.action != 'deye-auto-apply' }}")
+        self.assertIn("deye-auto-apply", write_step["if"])
         self.assertIn("DEYE_TOU_WRITE_ENABLED", write_step["if"])
         self.assertEqual(write_step["env"]["DEYE_APPROVAL_STAGE"], "execute")
         self.assertNotIn("sleep", json.dumps(workflow))

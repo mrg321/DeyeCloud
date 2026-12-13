@@ -69,8 +69,7 @@ las propuestas, las decisiones y su historial, con menos infraestructura.
    [API de repository_dispatch](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event).
 
 El cron externo conserva el disparo de `deye-daily.yml`. El evento privado
-de recomendación y el comentario humano se gestionan en GitHub
-independientemente de cron-job.org. El modo de prueba de la Fase 1 omite la
+de recomendación y el comentario humano se gestionan en GitHub. El modo de prueba de la Fase 1 omite la
 sincronización y el despacho privado.
 
 Para sincronizar manualmente solo el archivo del workflow se puede usar
@@ -103,6 +102,49 @@ sin escribir.
   no ha llegado otro evento.
 
 ## Caducidad, integridad y recuperación
+
+### Aplicación automática por silencio
+
+Con `DEYE_APPROVAL_ENABLED=true`, `DEYE_TOU_WRITE_ENABLED=true` y el
+disparador externo configurado, los
+Issues nuevos con una recomendación TOU ejecutable anuncian la aplicación
+automática si transcurren 60 minutos desde su apertura sin un comando de
+revisión de una cuenta autorizada. Configura `DEYE_AUTO_APPLY_MINUTES`
+en **DeyeCloud** para cambiar la espera de los Issues nuevos. El workflow
+diario sincroniza la variable a **DeyeCloud-data**. El valor `0` deshabilita
+la aplicación automática, incluidas las propuestas pendientes, cuando se
+sincroniza al privado.
+
+Al abrir el Issue, el workflow privado programa una única llamada en
+cron-job.org y termina. Se redondea hacia arriba al minuto siguiente si
+la apertura tiene segundos. Un Issue abierto a las 20:00:20 se programa
+para las 21:01 con la espera de 60 minutos. El job externo caduca al
+terminar ese minuto y se reutiliza para el siguiente Issue. La hora
+programada debe preceder a `DEYE_APPROVAL_CUTOFF`. Si ya hay una decisión
+cuando llega el disparo, la ejecución termina sin enviar una orden.
+[API de cron-job.org](https://docs.cron-job.org/rest-api.html).
+
+1. Crea un job dedicado inicialmente deshabilitado en cron-job.org. Configura
+   un POST a `https://api.github.com/repos/mrg321/DeyeCloud-data/dispatches`,
+   con cuerpo `{"event_type":"deye-auto-apply"}` y cabecera
+   `Content-Type: application/json`.
+2. Añade al POST la cabecera `Authorization: Bearer <token>`. Usa un token
+   dedicado, limitado al repositorio privado, con **Contents: write**.
+   [API de repository_dispatch](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event).
+3. En **DeyeCloud**, guarda el ID del job como variable
+   `DEYE_AUTO_APPLY_CRON_JOB_ID` y la clave de la API de cron-job.org como
+   secreto `DEYE_CRON_JOB_API_KEY` del entorno `deye-production`. La ejecución
+   diaria sincroniza ambos valores a **DeyeCloud-data** antes de publicar la
+   recomendación. El workflow privado actualiza el horario y habilita el job.
+   Si omites ambos ajustes en **DeyeCloud**, el flujo queda en aprobación manual.
+
+Los comandos `approve`, `reject`, `cancel` y `edit` de una cuenta autorizada
+en el Issue detienen el envío automático aunque su job siga en cola.
+Una revisión creada mediante `edit` requiere aprobación manual. El flujo
+automático vuelve a comprobar el Issue antes de enviar la orden, registra
+`auto_approved` en la misma operación Git que reserva el envío y deja el
+resultado de la escritura y la lectura de verificación en
+`approvals/executions/<fecha>/<huella>.json`.
 
 En una propuesta TOU que incluye el comando de edición, publica un comentario
 nuevo como `/deye edit 1:60:on 3:-:off`. Cada bloque indica

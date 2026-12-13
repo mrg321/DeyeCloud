@@ -94,6 +94,101 @@ class TouWriteTests(unittest.TestCase):
     def audit(self, identity):
         return self.store.read(f"approvals/executions/{DAY}/{identity}.json")
 
+    def start_automatic_proposal(self, minutes=60):
+        approval.notify(self.store, DAY, "23:00", NOW, REVIEWERS,
+                        execution_enabled=True, auto_minutes=minutes)
+        return self.store.read(f"approvals/current/{DAY}.json")["proposal_id"]
+
+    def run_timeout(self, minutes):
+        now = NOW + timedelta(minutes=minutes)
+        devices = self.client.query_read.side_effect
+
+        def fresh_read(name, arguments):
+            result = deepcopy(devices(name, arguments))
+            if name == "deye_device_latest":
+                result["deviceDataList"][0]["collectionTime"] = int(now.timestamp())
+            return result
+
+        with patch("builtins.print"):
+            self.client.query_read.side_effect = fresh_read
+            try:
+                return approval.execute_timeout(lambda: self.store, REVIEWERS, lambda: now,
+                                                client_factory=self.client_factory)
+            finally:
+                self.client.query_read.side_effect = devices
+
+    def test_timeout_writes_the_published_body_once_and_audits_the_decision(self):
+        identity = self.start_automatic_proposal(75)
+        self.assertIn("75 min", self.store.issues[1]["body"])
+        self.assertEqual(self.run_timeout(74), "NO_EXECUTABLE_APPROVAL")
+        self.client_factory.assert_not_called()
+        self.assertEqual(self.run_timeout(75), "VERIFIED")
+        self.assertEqual(self.run_timeout(85), "NO_EXECUTABLE_APPROVAL")
+        self.client.write_tou.assert_called_once_with(self.body)
+        decision = self.store.read(approval.decision_path(DAY, identity))
+        self.assertEqual((decision["status"], decision["trigger"]), ("auto_approved", "timeout"))
+        self.assertEqual(self.audit(identity)["status"], "verified")
+        self.assertEqual(self.store.issues[1]["state"], "closed")
+
+    def test_cron_job_schedules_only_the_first_whole_minute_after_the_wait(self):
+        self.start_automatic_proposal(75)
+        self.store.issues[1]["created_at"] = (NOW + timedelta(seconds=20)).isoformat()
+        repo = "test/DeyeCloud-data"
+        with patch.object(approval.requests, "Session") as factory, patch("builtins.print"):
+            session = factory.return_value.__enter__.return_value
+            session.get.return_value = Mock(status_code=200, **{"json.return_value": {"jobDetails": {
+                "url": f"https://api.github.com/repos/{repo}/dispatches", "requestMethod": 1,
+                "extendedData": {"body": '{"event_type":"deye-auto-apply"}'},
+            }}})
+            session.patch.return_value.status_code = 200
+            approval.schedule_auto_apply(self.store, DAY, repo, "42", "fake", NOW + timedelta(minutes=1))
+            session.patch.assert_called_once()
+            self.assertEqual(session.patch.call_args.args[0], "https://api.cron-job.org/jobs/42")
+            self.assertEqual(session.patch.call_args.kwargs["json"], {"job": {"enabled": True, "schedule": {
+                "timezone": "UTC", "expiresAt": 20261120191659, "hours": [19], "minutes": [16],
+                "mdays": [20], "months": [11], "wdays": [-1],
+            }}})
+            session.reset_mock()
+            approval.schedule_auto_apply(self.store, DAY, repo, "42", "fake", NOW + timedelta(minutes=76))
+            session.patch.assert_not_called()
+
+    def test_timeout_respects_a_reviewer_command_even_before_its_job_runs(self):
+        identity = self.start_automatic_proposal()
+        for command in ("approve", "reject", "cancel", "edit"):
+            with self.subTest(command=command):
+                self.store.event(command, short=True)
+                self.assertEqual(self.run_timeout(60), "NO_EXECUTABLE_APPROVAL")
+        self.client_factory.assert_not_called()
+        self.assertIsNone(self.store.read(approval.decision_path(DAY, identity)))
+
+    def test_timeout_skips_legacy_proposals(self):
+        self.start_automatic_proposal(0)
+        self.assertEqual(self.run_timeout(60), "NO_EXECUTABLE_APPROVAL")
+        self.client_factory.assert_not_called()
+
+    def test_timeout_rechecks_comments_after_the_inverter_preflight(self):
+        identity = self.start_automatic_proposal()
+
+        def dynamic_read(*args):
+            self.store.event("cancel", short=True)
+            return self.before
+
+        self.client.read_dynamic_tou_result.side_effect = dynamic_read
+        with self.assertRaisesRegex(ValueError, "APPROVAL_CHANGED"):
+            self.run_timeout(60)
+        self.client.write_tou.assert_not_called()
+        self.assertIsNone(self.store.read(approval.decision_path(DAY, identity)))
+        self.assertEqual(self.store.issues[1]["state"], "open")
+        self.assertIsNone(self.audit(identity))
+        reservation = next(value for path, value in self.store.entries.items()
+                           if path.startswith("state/inverter-locks/"))
+        self.assertFalse(reservation["locked"])
+
+    def test_timeout_skips_expired_proposals(self):
+        self.start_automatic_proposal()
+        self.assertEqual(self.run_timeout(240), "NO_EXECUTABLE_APPROVAL")
+        self.client_factory.assert_not_called()
+
     def start_editable_proposal(self):
         report = self.store.read(f"recommendations/{DAY}.json")
         simulation = report["tou_simulation"]

@@ -24,17 +24,19 @@ def private_store_from_environment():
 
 
 class InverterLock:
-    def __init__(self, factory, serial, clock, *, execution_path=None):
+    def __init__(self, factory, serial, clock, *, execution_path=None, record_preflight=True):
         identity = hashlib.sha256(f"eu:{serial.casefold()}".encode()).hexdigest()
         self.path = f"state/inverter-locks/{identity}.json"
         self.execution_path = execution_path
+        self.record_preflight = record_preflight
         self.factory = factory
         self.clock = clock
         self.record = {"owner": uuid4().hex, "locked": True, "status": "validating"}
 
-    def _publish(self, store, record):
-        changes = {self.path: record}
-        if self.execution_path:
+    def _publish(self, store, record, additional_changes=None):
+        changes = {**(additional_changes or {}), self.path: record}
+        if self.execution_path and (self.record_preflight
+                                    or record["status"] not in {"validating", "preflight_failed"}):
             changes[self.execution_path] = record
         if not store.publish(changes):
             raise PrivateStoreError("INVERTER_LOCK_COMMIT_FAILED")
@@ -56,9 +58,8 @@ class InverterLock:
         with closing(self.factory()) as store:
             if store.read(self.path) != self.record:
                 raise PrivateStoreError("INVERTER_LOCK_LOST")
-            if validate is not None:
-                validate(store)
-            self._publish(store, record)
+            additional_changes = validate(store) if validate is not None else None
+            self._publish(store, record, additional_changes)
         self.record = record
 
     def __exit__(self, exc_type, exc, traceback):

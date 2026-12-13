@@ -108,6 +108,8 @@ el comentario `/deye approve <fecha> <huella>`. Cuando se habilita
 el inversor y el JSON completo de la estrategia TOU recomendada. El mismo
 evento de aprobación registra la decisión y, después, llama al ejecutor.
 Las propuestas emitidas como simulación siguen siendo de simulación.
+Los Issues nuevos con una propuesta TOU ejecutable también pueden autorizar
+el envío al vencer la [espera configurable por silencio](approval.md#aplicación-automática-por-silencio).
 Configurar la variable y las credenciales Deye en `DeyeCloud`. La ejecución
 diaria sincroniza las credenciales, los flags y la plantilla del workflow
 privado antes de enviar la propuesta a aprobación. [Configuración de la

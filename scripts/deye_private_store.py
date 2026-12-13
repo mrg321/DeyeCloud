@@ -96,7 +96,8 @@ class GitHubPrivateStore:
                     if len(content) > 8 * 1024 * 1024:
                         raise PrivateStoreError("PRIVATE_STORE_RESPONSE_LIMIT")
                 result = json.loads(content)
-                if type(result) is not dict and not (path.startswith("/issues?") and type(result) is list):
+                issue_list = path.startswith("/issues?") or re.fullmatch(r"/issues/[0-9]+/comments\?.+", path)
+                if type(result) is not dict and not (issue_list and type(result) is list):
                     raise PrivateStoreError("PRIVATE_STORE_INVALID_RESPONSE")
                 return result
         except Exception:

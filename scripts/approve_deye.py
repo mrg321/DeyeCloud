@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 
+import requests
+
 from collect_deye_daily import CollectionError
 from deye_history_quality import MADRID
 from deye_private_store import GitHubPrivateStore, canonical
@@ -77,6 +79,57 @@ def expiry(day, cutoff):
     if local.replace(fold=0).utcoffset() != local.replace(fold=1).utcoffset():
         raise ValueError("AMBIGUOUS_CUTOFF")
     return local
+
+
+def auto_apply_minutes(raw):
+    if not re.fullmatch(r"[0-9]{1,4}", raw):
+        raise ValueError("INVALID_AUTO_APPLY_MINUTES")
+    return int(raw)
+
+
+def schedule_auto_apply(store, day, repository, job_id, api_key, now):
+    current = store.read(f"approvals/current/{day}.json") or {}
+    identity = current.get("proposal_id")
+    if not identity or decision_path(day, identity) in store.entries:
+        return
+    record = store.read(proposal_path(day, identity))
+    payload = record["payload"]
+    if not (minutes := payload.get("auto_apply_minutes")):
+        return
+    issue = store._request("GET", f"/issues/{record['issue']}")
+    if issue["state"] != "open":
+        return
+    due = datetime.fromisoformat(issue["created_at"]).astimezone(UTC) + timedelta(minutes=minutes)
+    if due <= now:
+        return
+    run_at = due.replace(second=0, microsecond=0)
+    if run_at < due:
+        run_at += timedelta(minutes=1)
+    if run_at >= datetime.fromisoformat(payload["expires_at"]):
+        return
+    if not re.fullmatch(r"[1-9][0-9]*", job_id):
+        raise ValueError("INVALID_AUTO_APPLY_CRON_JOB")
+    url = f"https://api.cron-job.org/jobs/{job_id}"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(url, headers=headers, timeout=(5, 15), allow_redirects=False)
+        if response.status_code != 200:
+            raise ValueError("AUTO_APPLY_CRON_LOOKUP_FAILED")
+        job = response.json()["jobDetails"]
+        if (job["url"] != f"https://api.github.com/repos/{repository}/dispatches"
+                or job["requestMethod"] != 1
+                or json.loads(job["extendedData"]["body"]) != {"event_type": "deye-auto-apply"}):
+            raise ValueError("WRONG_AUTO_APPLY_CRON_JOB")
+        response = session.patch(url, headers=headers, timeout=(5, 15), allow_redirects=False,
+                                 json={"job": {"enabled": True, "schedule": {
+                                     "timezone": "UTC", "expiresAt": int(run_at.strftime("%Y%m%d%H%M59")),
+                                     "hours": [run_at.hour], "minutes": [run_at.minute],
+                                     "mdays": [run_at.day], "months": [run_at.month], "wdays": [-1],
+                                 }}})
+        if response.status_code != 200:
+            raise ValueError("AUTO_APPLY_CRON_UPDATE_FAILED")
+    print("Automatic execution scheduled for", run_at.astimezone(MADRID).isoformat())
 
 
 def reviewer_ids(raw):
@@ -273,6 +326,9 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
     if execution:
         lines += ["", "~~~json", json.dumps(payload["write_body"], indent=2,
                                           sort_keys=sort_write_keys), "~~~"]
+        if minutes := payload.get("auto_apply_minutes"):
+            lines += ["", f"Si pasan {minutes} min desde la apertura sin un comando de revisión, "
+                      "la propuesta se aplicará automáticamente antes de caducar."]
     if payload["actionable"]:
         lines += ["", "~~~text", *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
         if "revision_inputs" in result:
@@ -437,7 +493,7 @@ def reconcile_expiry(store, now):
     return False
 
 
-def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
+def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False, auto_minutes=0):
     if day != str(now.astimezone(MADRID).date() + timedelta(days=1)):
         return "STALE_DISPATCH"
     report = store.read(f"recommendations/{day}.json")
@@ -477,6 +533,8 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False):
                    "proposed_periods": strategies.get("full", {}).get("periods")}
         if executable:
             payload.update(execution_binding(store, payload, report))
+            if auto_minutes:
+                payload["auto_apply_minutes"] = auto_minutes
     payload["short_commands"] = True
     identity = digest(payload)
     if proposal_path(day, identity) in store.entries:
@@ -543,6 +601,7 @@ def revise(store, payload, identity, report, record, actor, comment, arguments, 
         revised_report = with_revision(report, revision)
         revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision),
                    "short_commands": True}
+        revised.pop("auto_apply_minutes", None)
         if revised["execution_enabled"]:
             binding = execution_binding(store, revised, revised_report)
             if any(binding[key] != payload[key] for key in ("installation", "tou_baseline", "battery_baseline")):
@@ -707,6 +766,82 @@ def execute_event(factory, event, reviewers, clock, *, client_factory=DeyeContro
     return apply_approved(factory, client_factory, day, identity, authorize, clock)
 
 
+def has_review_command(store, number, reviewers, day, identity, opened, now):
+    for page in range(1, 101):
+        comments = store._request("GET", f"/issues/{number}/comments?per_page=100&page={page}")
+        for comment in comments:
+            user = comment["user"]
+            if user["type"] != "User" or user["id"] not in reviewers:
+                continue
+            parsed = parse_command(comment["body"].strip())
+            if (parsed and (parsed[2] is None or parsed[1:3] == (day, identity))
+                    and opened <= datetime.fromisoformat(comment["created_at"]) <= now):
+                return True
+        if len(comments) < 100:
+            return False
+    raise ValueError("ISSUE_COMMENT_LIMIT")
+
+
+def execute_timeout(factory, reviewers, clock, *, client_factory=DeyeControlClient):
+    day = str(clock().astimezone(MADRID).date() + timedelta(days=1))
+    current_path = f"approvals/current/{day}.json"
+    with closing(factory()) as store:
+        identity = (store.read(current_path) or {}).get("proposal_id")
+        if not identity:
+            return "NO_EXECUTABLE_APPROVAL"
+        path = decision_path(day, identity)
+        decision = store.read(path)
+        if decision:
+            if decision["status"] == "auto_approved":
+                issue = store._request("GET", f"/issues/{decision['issue']}")
+                if issue["state"] == "open":
+                    close_issue(store, decision["issue"])
+            return "NO_EXECUTABLE_APPROVAL"
+
+    def authorize(store, now):
+        record = store.read(proposal_path(day, identity)) or {}
+        payload = record.get("payload") or {}
+        current = store.read(current_path) or {}
+        minutes = payload.get("auto_apply_minutes")
+        if (type(minutes) is not int or minutes <= 0 or payload.get("schema_version") != 2
+                or payload.get("execution_enabled") is not True or payload.get("actionable") is not True
+                or "revision_sha256" in payload or payload.get("date") != day or digest(payload) != identity
+                or current.get("proposal_id") != identity
+                or current.get("report_sha256") != payload.get("report_sha256") or path in store.entries
+                or now >= datetime.fromisoformat(payload["expires_at"])):
+            return None
+        number = record["issue"]
+        issue = store._request("GET", f"/issues/{number}")
+        opened = datetime.fromisoformat(issue["created_at"])
+        if (issue["state"] != "open" or "pull_request" in issue
+                or issue["title"] != f"Deye · {day} · {identity[:16]}"
+                or issue["user"]["login"] != "github-actions[bot]" or issue["user"]["type"] != "Bot"
+                or now < opened + timedelta(minutes=minutes)):
+            return None
+        report = store.read(f"recommendations/{day}.json")
+        if (report is None or digest(report) != payload["report_sha256"]
+                or not issue_body_matches(store, issue["body"], payload, identity, report)):
+            return None
+        binding = execution_binding(store, payload, report)
+        if any(payload.get(key) != value for key, value in binding.items()):
+            return None
+        if has_review_command(store, number, reviewers, day, identity, opened, now):
+            return None
+        return payload
+
+    def auto_decision(store, now):
+        number = store.read(proposal_path(day, identity))["issue"]
+        return {path: terminal(day, identity, "auto_approved", now, issue=number, trigger="timeout")}
+
+    result = apply_approved(factory, client_factory, day, identity, authorize, clock,
+                            sending_changes=auto_decision)
+    with closing(factory()) as store:
+        decision = store.read(path)
+        if decision and decision["status"] == "auto_approved":
+            close_issue(store, decision["issue"])
+    return result
+
+
 def main():
     try:
         repository = os.environ["GITHUB_REPOSITORY"]
@@ -723,12 +858,20 @@ def main():
         if ids != reviewers.keys() or any(not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login) for login in reviewers.values()):
             raise ValueError("INVALID_REVIEWER_LOGINS")
         now = datetime.now(UTC)
-        if event_name == "repository_dispatch" and event.get("action") != "deye-recommendation":
+        action = event.get("action")
+        if event_name == "repository_dispatch" and action not in {"deye-recommendation", "deye-auto-apply"}:
             raise ValueError("INVALID_DISPATCH")
         def store_from_event():
             return GitHubPrivateStore(repository, os.environ["GH_TOKEN"],
                                       public_repository=os.environ["DEYE_APPROVAL_CODE_REPOSITORY"])
         enabled = os.environ.get("DEYE_TOU_WRITE_ENABLED") == "true"
+        if event_name == "repository_dispatch" and action == "deye-auto-apply":
+            if (not enabled or os.environ.get("DEYE_APPROVAL_STAGE") != "execute"
+                    or not auto_apply_minutes(os.environ.get("DEYE_AUTO_APPLY_MINUTES") or "60")):
+                return 0
+            result = execute_timeout(store_from_event, reviewers, lambda: datetime.now(UTC))
+            print("Automatic execution:", result)
+            return 0 if result in {"VERIFIED", "NO_EXECUTABLE_APPROVAL", "ALREADY_ATTEMPTED"} else 1
         if os.environ.get("DEYE_APPROVAL_STAGE") == "execute":
             if not enabled or event_name != "issue_comment":
                 return 0
@@ -743,9 +886,19 @@ def main():
                 if reconcile_expiry(store, now):
                     store.close()
                     store = store_from_event()
-                result = notify(store, event["client_payload"]["date"],
+                day = event["client_payload"]["date"]
+                minutes = auto_apply_minutes(os.environ.get("DEYE_AUTO_APPLY_MINUTES") or "60")
+                job_id = os.environ.get("DEYE_AUTO_APPLY_CRON_JOB_ID")
+                api_key = os.environ.get("DEYE_CRON_JOB_API_KEY")
+                if enabled and minutes and bool(job_id) != bool(api_key):
+                    raise ValueError("INCOMPLETE_AUTO_APPLY_CRON_CONFIGURATION")
+                result = notify(store, day,
                                 os.environ.get("DEYE_APPROVAL_CUTOFF") or "23:00", now, reviewers,
-                                execution_enabled=enabled)
+                                execution_enabled=enabled,
+                                auto_minutes=minutes if job_id and api_key else 0)
+                if enabled and minutes and job_id and result in {"NOTIFIED", "ALREADY_NOTIFIED"}:
+                    with closing(store_from_event()) as refreshed:
+                        schedule_auto_apply(refreshed, day, repository, job_id, api_key, datetime.now(UTC))
         finally:
             store.close()
     except Exception:

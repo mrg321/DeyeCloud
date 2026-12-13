@@ -114,7 +114,7 @@ def check_inverter(client, installation, battery, now):
         raise ValueError("BATTERY_SETTINGS_CHANGED")
 
 
-def apply_approved(factory, client_factory, day, identity, authorize, clock):
+def apply_approved(factory, client_factory, day, identity, authorize, clock, *, sending_changes=None):
     with closing(factory()) as store:
         payload = authorize(store, clock())
     if payload is None:
@@ -123,14 +123,18 @@ def apply_approved(factory, client_factory, day, identity, authorize, clock):
     serial = installation["device_sn"]
     path = f"approvals/executions/{day}/{identity}.json"
     try:
-        with InverterLock(factory, serial, clock, execution_path=path) as lock:
+        with InverterLock(factory, serial, clock, execution_path=path,
+                          record_preflight=sending_changes is None) as lock:
             with client_factory() as client:
                 client.ensure_authenticated()
                 without_verified_sell(read_dynamic_tou(client, serial))
                 check_inverter(client, installation, payload["battery_baseline"], clock())
                 def recheck_approval(store):
-                    if authorize(store, clock()) != payload:
+                    now = clock()
+                    if authorize(store, now) != payload:
                         raise ValueError("APPROVAL_CHANGED")
+                    if sending_changes is not None:
+                        return sending_changes(store, now)
 
                 lock.checkpoint("sending", validate=recheck_approval)
                 if clock() >= datetime.fromisoformat(payload["expires_at"]):
