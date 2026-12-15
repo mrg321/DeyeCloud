@@ -131,7 +131,7 @@ def forecast(day, config, *, get=requests.get):
             WEATHER_LOG.debug("date=%s model=%s rejected reason=%s", day, model, reason)
         else:
             WEATHER_LOG.debug("date=%s model=%s accepted hours=%d", day, model, len(models[model]["hours"]))
-    operational = models[WEATHER_MODEL]
+    operational = models[WEATHER_MODEL] or models[WEATHER_COMPARISON_MODEL]
     WEATHER_LOG.debug("date=%s selected_model=%s", day, operational["model"] if operational else "none")
     if operational is None:
         return unavailable_forecast(config, models)

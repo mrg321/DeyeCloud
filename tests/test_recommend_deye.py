@@ -298,14 +298,14 @@ class ReadOnlyRecommendationTests(unittest.TestCase):
                     comparison_only = forecast(day, settings(), get=get)
                 self.assertIn("model=ecmwf_ifs rejected reason=INCOMPLETE_WEATHER_HOUR field=sunshine_duration",
                               debug.output[0])
-                self.assertIn("selected_model=none", debug.output[-1])
+                self.assertIn("selected_model=icon_eu", debug.output[-1])
                 self.assertEqual([call.kwargs["params"]["models"] for call in get.call_args_list],
                                  ["ecmwf_ifs", "icon_eu"])
-                self.assertIsNone(comparison_only["model"])
-                self.assertEqual(comparison_only["confidence"], "unavailable")
+                self.assertEqual(comparison_only["model"], "icon_eu")
+                self.assertNotEqual(comparison_only["confidence"], "unavailable")
                 self.assertIsNone(comparison_only["models"]["ecmwf_ifs"])
-                self.assertNotIn("hours", comparison_only)
-                self.assertEqual(comparison_only["models"]["icon_eu"]["sunshine_hours"], count / 4)
+                self.assertEqual(comparison_only["hours"], comparison_only["models"]["icon_eu"]["hours"])
+                self.assertEqual(comparison_only["sunshine_hours"], count / 4)
 
     def test_forecast_debug_reports_http_and_network_errors_without_raw_details(self):
         response = Mock(status_code=429)

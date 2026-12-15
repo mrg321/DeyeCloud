@@ -138,8 +138,8 @@ para evaluarlo. El TOU actual se simula como referencia aunque supere el 80 %.
 - **ICON-EU** (`icon_eu`) se consulta en cada previsión para comparar resultados.
   El JSON privado guarda ambos resultados en `forecast.models` y el modelo
   operativo en `forecast.model`. Si ECMWF IFS falla o devuelve datos incompletos,
-  la previsión operativa queda como no disponible y el resultado de ICON-EU
-  sigue disponible para consulta si la petición tuvo éxito.
+  se usa ICON-EU como modelo operativo si sus datos son válidos. La previsión
+  queda como no disponible solo si ambos modelos fallan o dan datos incompletos.
   Los issues muestran las horas solares pico equivalentes de ambos modelos,
   el porcentaje de pérdidas y el modelo operativo. Para
   comparar ambos modelos, consulta Single Runs por separado con `models=icon_eu`
