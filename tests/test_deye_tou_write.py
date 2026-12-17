@@ -189,7 +189,7 @@ class TouWriteTests(unittest.TestCase):
         self.assertEqual(self.run_timeout(240), "NO_EXECUTABLE_APPROVAL")
         self.client_factory.assert_not_called()
 
-    def start_editable_proposal(self):
+    def start_editable_proposal(self, *, no_robust_change=False):
         report = self.store.read(f"recommendations/{DAY}.json")
         simulation = report["tou_simulation"]
         simulation["night_soc"] = {
@@ -205,6 +205,11 @@ class TouWriteTests(unittest.TestCase):
             "stress_hours": [], "initial": 55, "limits": [30, 4, 4], "config": settings(),
             "night_hours": [0], "checkpoint": 1, "required_soc": 30,
         }
+        if no_robust_change:
+            simulation["decision"] = "hold"
+            simulation["decision_reason"] = "NO_ROBUST_TOU_CHANGE"
+            simulation["strategies"]["full"]["periods"] = deepcopy(
+                simulation["strategies"]["current"]["periods"])
         approval.notify(self.store, DAY, "23:00", NOW, REVIEWERS, execution_enabled=True)
         return report
 
@@ -245,6 +250,48 @@ class TouWriteTests(unittest.TestCase):
         self.client.read_dynamic_tou_result.side_effect = [self.before, readback]
         self.assertEqual(self.execute(vote), "VERIFIED")
         self.client.write_tou.assert_called_once_with(expected)
+
+    def test_no_robust_change_keeps_edit_only_issue_open_then_requires_explicit_approval(self):
+        self.start_editable_proposal(no_robust_change=True)
+        original, _ = self.store.event("approve", short=True)
+        original_record = self.store.read(approval.proposal_path(DAY, original))
+        original_payload = original_record["payload"]
+        original_issue = self.store.issues[original_record["issue"]]
+        self.assertFalse(original_payload["actionable"])
+        self.assertTrue(original_payload["editable_only"])
+        self.assertFalse(original_payload["execution_enabled"])
+        self.assertTrue(original_payload["edit_execution_enabled"])
+        self.assertEqual(original_issue["state"], "open")
+        self.assertIn("/deye edit 1:60:on", original_issue["body"])
+        self.assertNotIn("/deye approve", original_issue["body"])
+        self.assertNotIn(approval.decision_path(DAY, original), self.store.entries)
+
+        _, approval_event = self.store.event("approve", short=True)
+        self.assertEqual(approval.decide(self.store, approval_event, REVIEWERS, NOW), "INVALID_PROPOSAL")
+        self.assertEqual(original_issue["state"], "open")
+
+        parent, edit_event = self.edit("1:70:off")
+        self.assertEqual(approval.decide(self.store, edit_event, REVIEWERS, NOW), "REVISED")
+        revision_id = self.store.entries[f"approvals/current/{DAY}.json"]["proposal_id"]
+        revision_record = self.store.read(approval.proposal_path(DAY, revision_id))
+        revised_payload = revision_record["payload"]
+        self.assertTrue(revised_payload["actionable"])
+        self.assertFalse(revised_payload.get("editable_only", False))
+        self.assertTrue(revised_payload["execution_enabled"])
+        self.assertNotIn("auto_apply_minutes", revised_payload)
+        self.assertEqual(self.store.issues[original_record["issue"]]["state"], "closed")
+        self.assertEqual(self.store.issues[revision_record["issue"]]["state"], "open")
+
+        _, vote = self.store.event("approve", short=True)
+        self.assertEqual(approval.decide(self.store, vote, REVIEWERS, NOW), "APPROVED")
+        self.assertEqual(self.store.issues[revision_record["issue"]]["state"], "closed")
+
+    def test_no_robust_change_edit_only_issue_expires(self):
+        self.start_editable_proposal(no_robust_change=True)
+        identity, _ = self.store.event("edit", short=True)
+        self.assertTrue(approval.reconcile_expiry(self.store, NOW + timedelta(hours=4)))
+        self.assertEqual(self.store.read(approval.decision_path(DAY, identity))["status"], "expired")
+        self.assertEqual(self.store.issues[1]["state"], "closed")
 
     def test_unsafe_edit_explains_reserve_failure_and_keeps_original(self):
         self.start_editable_proposal()

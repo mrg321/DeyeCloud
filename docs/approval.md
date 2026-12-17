@@ -92,9 +92,13 @@ sin escribir.
   la propuesta mediante el registro privado asociado a ese Issue. Los comandos
   completos con fecha y huella siguen siendo válidos.
 - Los informes que recomiendan mantener la configuración o abstenerse
-  generan un Issue informativo. El registro `no_change` cierra el Issue.
-  Una propuesta creada después de la hora límite se registra como caducada
-  en el mismo flujo.
+  generan un Issue informativo que se cierra con el registro `no_change`.
+  Excepción: si la simulación TOU devuelve `NO_ROBUST_TOU_CHANGE`, el Issue
+  permanece abierto hasta su vencimiento y permite únicamente `/deye edit`.
+  Esa edición solo cambia el SOC objetivo y la carga de red (`on/off`) de los
+  tramos; crea una revisión que requiere aprobación explícita. La propuesta
+  original no se puede aprobar ni aplicar automáticamente. Una propuesta
+  creada después de la hora límite se registra como caducada en el mismo flujo.
 - Consulta la decisión en `approvals/decisions/<fecha>/<huella>.json` en el
   privado. El registro conserva el identificador de cuenta, el comando,
   la hora del comentario y el resultado. El Issue se cierra después del

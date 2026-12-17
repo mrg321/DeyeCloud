@@ -329,7 +329,12 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
         if minutes := payload.get("auto_apply_minutes"):
             lines += ["", f"Si pasan {minutes} min desde la apertura sin un comando de revisión, "
                       "la propuesta se aplicará automáticamente antes de caducar."]
-    if payload["actionable"]:
+    if payload.get("editable_only"):
+        lines += ["", "No se encontró un cambio TOU robusto. Solo se admite editar el SOC "
+                  "y la carga de red (`on/off`) de los tramos."]
+        if "revision_inputs" in result:
+            lines += edit_instructions(payload, identity)
+    elif payload["actionable"]:
         lines += ["", "~~~text", *(command_text(payload, identity, command) for command in DECISIONS), "~~~"]
         if "revision_inputs" in result:
             lines += edit_instructions(payload, identity)
@@ -506,6 +511,16 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False, auto_
     target = result.get("recommended_soc")
     wants_review = (phase3["decision"] == "review" if phase3 is not None else result["decision"] == "recommend")
     actionable = wants_review and now < deadline
+    edit_candidate = (phase3 is not None and phase3.get("decision") == "hold"
+                      and phase3.get("decision_reason") == "NO_ROBUST_TOU_CHANGE")
+    editable_only = edit_candidate and now < deadline
+    if editable_only:
+        strategies = phase3.get("strategies", {})
+        current_periods = strategies.get("current", {}).get("periods")
+        if (type(current_periods) is not list or len(current_periods) != 6
+                or not isinstance(phase3.get("revision_inputs"), dict)
+                or not isinstance(phase3.get("snapshot_sha256"), str)):
+            raise ValueError("EDITABLE_TOU_BASELINE_UNAVAILABLE")
     if phase3 is None and actionable and (type(target) is not int or not 0 <= target <= 100
                        or type(targets) is not list or len(targets) != 2
                        or any(type(item) is not int or not 0 <= item <= 100 for item in targets)
@@ -518,7 +533,11 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False, auto_
     if current.get("report_sha256") == report_hash:
         previous = store.read(proposal_path(day, current["proposal_id"])) or {}
         previous_payload = previous.get("payload", {})
-        if "revision_sha256" in previous_payload or bool(previous_payload.get("execution_enabled")) == executable:
+        if ("revision_sha256" in previous_payload
+                or (bool(previous_payload.get("execution_enabled")) == executable
+                    and bool(previous_payload.get("editable_only")) == editable_only
+                    and (not editable_only
+                         or bool(previous_payload.get("edit_execution_enabled")) == bool(execution_enabled)))):
             return "ALREADY_NOTIFIED"
     payload = {"schema_version": 1, "date": day, "report_sha256": report_hash,
                "expires_at": deadline.isoformat(), "current_targets": targets,
@@ -531,6 +550,9 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False, auto_
                    "execution_enabled": executable, "snapshot_sha256": phase3.get("snapshot_sha256"),
                    "current_periods": strategies.get("current", {}).get("periods"),
                    "proposed_periods": strategies.get("full", {}).get("periods")}
+        if editable_only:
+            payload.update(editable_only=True, edit_execution_enabled=bool(execution_enabled),
+                           proposed_periods=current_periods)
         if executable:
             payload.update(execution_binding(store, payload, report))
             if auto_minutes:
@@ -550,8 +572,8 @@ def notify(store, day, cutoff, now, reviewers, *, execution_enabled=False, auto_
         changes[decision_path(day, previous)] = terminal(
             day, previous, "superseded", now, replacement=identity, issue=previous_issue)
         close.append(previous_issue)
-    if not actionable:
-        status = "expired" if wants_review else "no_change"
+    if not actionable and not editable_only:
+        status = "expired" if wants_review or edit_candidate else "no_change"
         changes[decision_path(day, identity)] = terminal(day, identity, status, now, issue=number)
         close.append(number)
     store.publish(changes)
@@ -599,12 +621,19 @@ def revise(store, payload, identity, report, record, actor, comment, arguments, 
         if "first_tariff_periods" in simulation:
             revision["first_tariff_periods"] = simulation["first_tariff_periods"]
         revised_report = with_revision(report, revision)
+        editable_only = payload.get("editable_only") is True
         revised = {**payload, "proposed_periods": periods, "revision_sha256": digest(revision),
                    "short_commands": True}
+        if editable_only:
+            revised.update(actionable=True, execution_enabled=payload.get("edit_execution_enabled") is True)
+            revised.pop("editable_only", None)
+            revised.pop("edit_execution_enabled", None)
         revised.pop("auto_apply_minutes", None)
         if revised["execution_enabled"]:
             binding = execution_binding(store, revised, revised_report)
-            if any(binding[key] != payload[key] for key in ("installation", "tou_baseline", "battery_baseline")):
+            if (not editable_only
+                    and any(binding[key] != payload[key]
+                            for key in ("installation", "tou_baseline", "battery_baseline"))):
                 raise ValueError("TOU_BASELINE_CHANGED")
             revised.update(binding)
     except ValueError as error:
@@ -654,7 +683,10 @@ def decide(store, event, reviewers, now, *, clock=None):
     if record is None or record["issue"] != event["issue"]["number"]:
         return "UNKNOWN_PROPOSAL"
     payload = record["payload"]
-    if digest(payload) != identity or payload["date"] != day or not payload["actionable"]:
+    editable_only = payload.get("editable_only") is True
+    if (digest(payload) != identity or payload["date"] != day
+            or (not payload["actionable"] and not (editable_only and command == "edit"))
+            or (editable_only and command != "edit")):
         return "INVALID_PROPOSAL"
     current = store.read(f"approvals/current/{day}.json") or {}
     if current.get("proposal_id") != identity:
