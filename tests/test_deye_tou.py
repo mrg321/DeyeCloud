@@ -8,6 +8,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from approve_deye import decide, digest, notify, proposal_path, tou_preflight
+from deye_revision import simulate_revision
 from deye_tou import Hour, Period, comparison, model_limits, read_periods, simulate
 from deye_workbook import add_recommendation_sheet, collection_workbook
 from recommend_deye import MADRID, hour_starts, settings, tou_hours, tou_recommendation
@@ -29,6 +30,14 @@ def snapshot(now, soc=100):
         "deye_read_battery_settings": {"status": "available", "data": {
             "battShutDownCapacity": 10, "battLowCapacity": 15,
             "maxChargeCurrent": 100, "maxDischargeCurrent": 100}}}}
+
+
+def aligned_snapshot(now, soc=30):
+    data = snapshot(now, soc)
+    data["parameters"]["deye_read_tou"]["data"]["timeUseSettingItems"] = [
+        dict(Period(hour, 30, hour == 0, 8000).record(), enableGeneration=False)
+        for hour in (0, 8, 10, 14, 18, 22)]
+    return data
 
 
 def weather(day, sunny=False):
@@ -105,6 +114,47 @@ class TouTests(TestCase):
                     self.assertGreaterEqual(night["proposed_worst_soc"] + 1e-9, minimum)
                     self.assertLess(result["strategies"]["full"]["avoided_net_cost_eur"],
                                     self.config["minimum_saving_eur"])
+
+    def test_evening_soc_constraint_enables_flat_grid_charge(self):
+        # Cloudy weekday: the current plan reaches 18:00 at the reserve, far
+        # below the SOC needed for the evening peak. The evening constraint
+        # must rank ahead of cost and of the minimum-saving threshold.
+        self.config.update(minimum_saving_eur=10, minimum_avoided_grid_charge_kwh=100)
+        load = [0.5] * 8 + [1.8] * 10 + [2] * 4 + [0.4] * 2
+        profiles = [(self.day - timedelta(days=delta), load, {}) for delta in (7, 14, 21)]
+        result = tou_recommendation(self.day, self.now, weather(self.day), profiles,
+                                    aligned_snapshot(self.now), self.config, fetch=weather)
+        evening = result["evening_soc"]
+        self.assertEqual(result["decision"], "review")
+        self.assertEqual(result["decision_reason"], "EVENING_SOC_REQUIRES_CHANGE")
+        self.assertEqual(evening["status"], "requires_change")
+        self.assertLess(evening["current_worst_soc"], evening["minimum_soc"])
+        self.assertGreaterEqual(evening["proposed_worst_soc"] + evening["tolerance_soc"],
+                                evening["minimum_soc"])
+        periods = result["strategies"]["full"]["periods"]
+        self.assertEqual(periods[3]["time"], "1400")
+        self.assertTrue(periods[3]["enableGridCharge"])
+        self.assertFalse(periods[4]["enableGridCharge"])
+
+        # A manual revision that still misses the 18:00 SOC is rejected.
+        revised = [dict(row) for row in result["strategies"]["current"]["periods"]]
+        revised[5]["soc"] = 40
+        with self.assertRaisesRegex(ValueError, "TOU_EVENING_SOC_UNREACHABLE"):
+            simulate_revision(result["revision_inputs"],
+                              result["strategies"]["current"]["periods"], revised)
+
+    def test_evening_soc_constraint_not_applied_on_weekend(self):
+        # 18:00-22:00 is valley at the weekend, so no evening constraint and
+        # no forced afternoon grid charge.
+        day = self.day + timedelta(days=5)
+        load = [0.5] * 8 + [1.8] * 10 + [2] * 4 + [0.4] * 2
+        profiles = [(day - timedelta(days=delta), load, {}) for delta in (7, 14, 21)]
+        result = tou_recommendation(day, self.now, weather(day), profiles,
+                                    aligned_snapshot(self.now), self.config, fetch=weather)
+        self.assertNotIn("evening_soc", result)
+        self.assertEqual(result["decision"], "hold")
+        self.assertEqual(result["strategies"]["full"]["periods"],
+                         result["strategies"]["current"]["periods"])
 
     def test_weekend_uniform_and_sunny(self):
         for sunny in (True, False):

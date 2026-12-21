@@ -240,6 +240,18 @@ def night_soc_text(night):
     return message
 
 
+def evening_soc_text(evening):
+    message = (f"**SOC a las 18:00 (inicio de la punta de tarde):** necesario "
+               f"{evening['minimum_soc']:.1f} % · vigente {evening['current_soc']:.1f} % "
+               f"(adverso {evening['current_worst_soc']:.1f} %) · alternativa "
+               f"{evening['proposed_soc']:.1f} % (adverso {evening['proposed_worst_soc']:.1f} %).")
+    if evening["status"] == "unreachable":
+        return message + " Ninguna alternativa evaluada alcanza el SOC necesario a las 18:00."
+    if evening["status"] == "requires_change":
+        return message + " El plan vigente no alcanza el SOC necesario a las 18:00."
+    return message
+
+
 def first_tariff_periods_text(summary):
     lines = []
     for band, label in (("flat", "llano"), ("peak", "punta")):
@@ -269,6 +281,8 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
              f"Caduca {payload['expires_at']} · confianza {result['confidence']}"]
     if "night_soc" in result:
         lines += ["", night_soc_text(result["night_soc"])]
+    if "evening_soc" in result:
+        lines += ["", evening_soc_text(result["evening_soc"])]
     lines += first_tariff_periods_text(result.get("first_tariff_periods", {}))
     strategies = result.get("strategies")
     if strategies:
@@ -322,6 +336,13 @@ def tou_issue_text(payload, identity, result, forecast, *, sort_write_keys=True)
     elif reason == "TOU_TARIFF_ALIGNMENT_UNREACHABLE":
         lines += ["", "El horario vigente cruza límites tarifarios y no se encontró "
                   "un plan alineado que cumpla las comprobaciones operativas."]
+    elif reason == "EVENING_SOC_REQUIRES_CHANGE":
+        lines += ["", "El plan vigente no llega a las 18:00 con el SOC necesario para la "
+                  "punta de tarde en el escenario central y el adverso. La propuesta lo "
+                  "corrige aunque no alcance el umbral de ahorro."]
+    elif reason == "EVENING_SOC_UNREACHABLE":
+        lines += ["", "Ningún plan evaluado llega a las 18:00 con el SOC necesario para la "
+                  "punta de tarde en el escenario central y el adverso."]
     lines += ["", reason]
     if execution:
         lines += ["", "~~~json", json.dumps(payload["write_body"], indent=2,

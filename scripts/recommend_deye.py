@@ -874,8 +874,21 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
     night_end, next_band, configured_minimum = night_soc_policy(target, config)
     required_soc = max(configured_minimum, limits[0], config["verified_device_minimum_soc"] or 0)
     checkpoint = sum(row.stamp[:10] == str(target) and row.hour < night_end for row in hours)
+    # SOC needed at 18:00 to cover the evening peak down to the reserve. It is
+    # a constraint for the optimizer, not just a reported figure, but only
+    # when 18:00-22:00 is actually a peak band on the target day.
+    evening = [row for row in hours if row.stamp[:10] == str(target) and 18 <= row.hour < 22]
+    deficit = sum(max(0., row.load - row.pv) for row in evening)
+    evening_required = limits[0] + 100 * deficit / (
+        config["battery_usable_kwh"] * config["discharge_efficiency"])
+    evening_peak = any(row.band == "peak" for row in evening)
+    evening_checkpoint = (sum(row.stamp[:10] == str(target) and row.hour < 18 for row in hours)
+                          if evening_peak else None)
+    evening_required_soc = min(100., evening_required) if evening_peak else None
     outcome = comparison(hours, periods, initial, limits, config, night_hours=night_window(config),
-                         stress_hours_profiles=stress_hours, checkpoint=checkpoint, required_soc=required_soc)
+                         stress_hours_profiles=stress_hours, checkpoint=checkpoint, required_soc=required_soc,
+                         evening_checkpoint=evening_checkpoint,
+                         evening_required_soc=evening_required_soc)
     night = outcome["night_soc"]
     night.update(hour=night_end, next_band=next_band)
     reference, proposed = (outcome["strategies"][key] for key in ("current", "full"))
@@ -894,19 +907,19 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
                                else "Desactivar la carga de red programada")
             changes.append({"period": index, "fields": fields,
                             "reason": ". ".join(reasons) + "."})
-    evening = [row for row in hours if row.stamp[:10] == str(target) and 18 <= row.hour < 22]
-    deficit = sum(max(0., row.load - row.pv) for row in evening)
-    evening_required = limits[0] + 100 * deficit / (
-        config["battery_usable_kwh"] * config["discharge_efficiency"])
     kind = day_type(target, config)
     season = (target.month % 12) // 3
     comparable = sum(day_type(row[0], config) == kind and (row[0].month % 12) // 3 == season
                      for row in selected)
     alignment = outcome["tariff_alignment"]
+    evening_status = outcome.get("evening_soc", {}).get("status")
     decision_reason = {
         "requires_change": "NIGHT_SOC_MINIMUM_REQUIRES_CHANGE",
         "unreachable": "NIGHT_SOC_UNREACHABLE",
-    }.get(night["status"], "SIMULATED_TOU_CHANGE" if changes else "NO_ROBUST_TOU_CHANGE")
+    }.get(night["status"], {
+        "requires_change": "EVENING_SOC_REQUIRES_CHANGE",
+        "unreachable": "EVENING_SOC_UNREACHABLE",
+    }.get(evening_status, "SIMULATED_TOU_CHANGE" if changes else "NO_ROBUST_TOU_CHANGE"))
     if not alignment["current_aligned"]:
         decision_reason = ("TOU_TARIFF_ALIGNMENT_REQUIRED" if alignment["proposed_aligned"]
                            else "TOU_TARIFF_ALIGNMENT_UNREACHABLE")
@@ -916,7 +929,9 @@ def tou_recommendation(target, now, weather, selected, snapshot, config, *, fetc
                                 "stress_hours": [[asdict(row) for row in scenario] for scenario in stress_hours],
                                 "initial": initial, "limits": limits, "config": config,
                                 "night_hours": sorted(night_window(config)),
-                                "checkpoint": checkpoint, "required_soc": required_soc},
+                                "checkpoint": checkpoint, "required_soc": required_soc,
+                                "evening_checkpoint": evening_checkpoint,
+                                "evening_required_soc": evening_required_soc},
             "estimated_midnight_soc": initial, "minimum_soc": limits[0], "issues": issues,
             "horizon": {"start": hours[0].stamp, "hours": len(hours)},
             "confidence": ("medium" if weather.get("confidence") == "medium" and not issues
