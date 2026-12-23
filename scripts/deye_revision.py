@@ -19,7 +19,6 @@ REASONS = {
     "TOU_RESERVE_UNREACHABLE": "El SOC cae por debajo de la reserva operativa en algún escenario.",
     "TOU_NIGHT_TARGET_TOO_LOW": "El objetivo del último periodo nocturno es inferior al mínimo exigido.",
     "TOU_NIGHT_SOC_UNREACHABLE": "La simulación no alcanza el SOC nocturno mínimo en todos los escenarios.",
-    "TOU_EVENING_SOC_UNREACHABLE": "La simulación no alcanza a las 18:00 el SOC necesario para la punta de tarde en el escenario central y el adverso.",
     "INVALID_TOU_PERIOD": "Algún periodo incumple los límites de escritura del inversor.",
     "TOU_BASELINE_CHANGED": "La configuración de referencia de Deye ha cambiado.",
 }
@@ -64,7 +63,5 @@ def simulate_revision(inputs, current, revised):
                        stress_hours_profiles=[[Hour(**row) for row in profile]
                                               for profile in inputs["stress_hours"]],
                        checkpoint=inputs["checkpoint"], required_soc=inputs["required_soc"],
-                       evening_checkpoint=inputs.get("evening_checkpoint"),
-                       evening_required_soc=inputs.get("evening_required_soc"),
                        revision=revised)
     return {key: outcome[key] for key in METRICS}

@@ -6,10 +6,6 @@ from math import ceil
 import re
 
 EPS = 1e-9
-# SOC points of slack at the evening checkpoint: the required SOC is derived
-# from estimated load and PV, so chasing a fraction of a point would force
-# grid charging for a negligible amount of peak energy.
-EVENING_SOC_TOLERANCE = 1.0
 
 
 @dataclass(frozen=True, order=True)
@@ -85,8 +81,7 @@ def hourly_steps(shares):
     return ((share, duration, index == len(shares) - 1) for index, share in enumerate(shares))
 
 
-def simulate(hours, periods, initial, limits, cfg, *, detail=False, checkpoint=None,
-             evening_checkpoint=None):
+def simulate(hours, periods, initial, limits, cfg, *, detail=False, checkpoint=None):
     capacity = cfg["battery_usable_kwh"]
     eta_c, eta_d = cfg["charge_efficiency"], cfg["discharge_efficiency"]
     floor, charge_kw, discharge_kw = limits
@@ -99,7 +94,6 @@ def simulate(hours, periods, initial, limits, cfg, *, detail=False, checkpoint=N
     minimum = initial
     minimum_end = 100.
     checkpoint_soc = initial if checkpoint == 0 else None
-    evening_soc = initial if evening_checkpoint == 0 else None
     steps = ((index, row, share, fraction, last) for index, row in enumerate(hours, 1)
              for share, fraction, last in hourly_steps(row.load_shares))
     for index, row, share, fraction, last in steps:
@@ -131,8 +125,6 @@ def simulate(hours, periods, initial, limits, cfg, *, detail=False, checkpoint=N
             minimum_end = min(minimum_end, end_soc)
             if index == checkpoint:
                 checkpoint_soc = end_soc
-            if index == evening_checkpoint:
-                evening_soc = end_soc
         for key, value in zip(result, (cost - credit, cost, credit, load, pv, direct, solar, grid,
                                        discharge, imported, exported, surplus - solar - exported, loss,
                                        imported if row.band == "peak" else 0.)):
@@ -156,8 +148,7 @@ def simulate(hours, periods, initial, limits, cfg, *, detail=False, checkpoint=N
             "minimum_hour_end_soc": minimum_end,
             "terminal_value_eur": terminal, "objective_eur": result["net_cost_eur"] - terminal,
             **({"hours": curve} if detail else {}),
-            **({"night_end_soc": checkpoint_soc} if checkpoint is not None else {}),
-            **({"evening_soc": evening_soc} if evening_checkpoint is not None else {})}
+            **({"night_end_soc": checkpoint_soc} if checkpoint is not None else {})}
 
 
 def tariff_boundaries(hours, config):
@@ -169,25 +160,12 @@ def tariff_boundaries(hours, config):
 
 
 def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_profiles=(),
-             checkpoint=None, required_soc=None, evening_checkpoint=None,
-             evening_required_soc=None, revision=None):
-    """Coordinate search from current, tariff and night-only configurations.
-
-    When evening_checkpoint and evening_required_soc are given, reaching that
-    SOC at the evening checkpoint (start of the evening peak) in both the
-    central scenario and the adverse one (load up, PV down) is a constraint
-    ranked ahead of cost, like the night checkpoint. Stress profiles are not
-    part of that constraint.
-    """
-    if (evening_checkpoint is None) != (evening_required_soc is None):
-        raise ValueError("EVENING_CONSTRAINT_INCOMPLETE")
+             checkpoint=None, required_soc=None, revision=None):
+    """Coordinate search from current, tariff and night-only configurations."""
     scenarios = [hours] + [
         [replace(row, load=row.load * (1 + load * cfg["load_uncertainty"]),
                  pv=row.pv * (1 + sun * cfg["pv_uncertainty"])) for row in hours]
         for load in (-1, 1) for sun in (-1, 1)]
-    # Scenario order above: central, then (load, sun) in (-1,-1), (-1,1),
-    # (1,-1), (1,1). The adverse scenario for the evening is load up, PV down.
-    adverse_index = 3
     scenarios.extend([replace(row, pv=row.pv * (1 - cfg["pv_uncertainty"])) for row in profile]
                      for profile in stress_hours_profiles)
     minimum = ceil(max(limits[0], cfg["verified_device_minimum_soc"] or 0))
@@ -197,8 +175,7 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
 
     def evaluate(plan):
         if plan not in cache:
-            cache[plan] = [simulate(rows, plan, initial, limits, cfg, checkpoint=checkpoint,
-                                    evening_checkpoint=evening_checkpoint)
+            cache[plan] = [simulate(rows, plan, initial, limits, cfg, checkpoint=checkpoint)
                            for rows in scenarios]
         return cache[plan]
 
@@ -207,22 +184,11 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
 
     must_raise = checkpoint is not None and night_soc(current) + EPS < required_soc
 
-    def evening_soc(plan):
-        outcomes = evaluate(plan)
-        return min(outcomes[0]["evening_soc"], outcomes[adverse_index]["evening_soc"])
-
-    def evening_deficit(plan):
-        if evening_checkpoint is None:
-            return 0.
-        return max(0., evening_required_soc - EVENING_SOC_TOLERANCE - evening_soc(plan))
-
-    must_raise_evening = evening_deficit(current) > EPS
-
     def score(plan):
         outcome = evaluate(plan)[0]
         cost = outcome["net_cost_eur"] if must_raise else outcome["objective_eur"]
         deficit = max(0., required_soc - night_soc(plan) - EPS) if must_raise else 0.
-        return (evening_deficit(plan), deficit, round(cost, 8), outcome["grid_charge_kwh"],
+        return (deficit, round(cost, 8), outcome["grid_charge_kwh"],
                 outcome["loss_kwh"], outcome["peak_import_kwh"], -outcome["solar_charge_kwh"],
                 sum(a != b for a, b in zip(current, plan)), plan)
 
@@ -261,24 +227,20 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
                     return "TOU_NIGHT_TARGET_TOO_LOW"
             if night_soc(plan) + EPS < required_soc:
                 return "TOU_NIGHT_SOC_UNREACHABLE"
-        if evening_deficit(plan) > EPS:
-            return "TOU_EVENING_SOC_UNREACHABLE"
         return None
 
     if revision is not None:
         failure = operational_failure(revision)
         if failure:
             raise ValueError(failure)
-        return {**evaluate(revision)[0], "worst_night_soc": night_soc(revision),
-                **({"worst_evening_soc": evening_soc(revision)}
-                   if evening_checkpoint is not None else {})}
+        return {**evaluate(revision)[0], "worst_night_soc": night_soc(revision)}
 
     def eligible(plan):
         if plan == current:
-            return not must_raise and not must_align and not must_raise_evening
+            return not must_raise and not must_align
         if operational_failure(plan):
             return False
-        if must_raise or must_align or must_raise_evening:
+        if must_raise or must_align:
             return True
         outcomes = evaluate(plan)
         savings = [a["objective_eur"] - b["objective_eur"] for a, b in zip(reference, outcomes)]
@@ -362,9 +324,9 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
                 break
     full = min(filter(eligible, candidates), key=score, default=current)
     plans = {"current": current, "night": night, "full": full}
-    constraints = {}
+    constraint = {}
     if checkpoint is not None:
-        constraints["night_soc"] = {
+        constraint = {
             "minimum_soc": required_soc,
             "current_soc": reference[0]["night_end_soc"],
             "proposed_soc": evaluate(full)[0]["night_end_soc"],
@@ -372,32 +334,18 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
             "proposed_worst_soc": night_soc(full),
             "status": ("unreachable" if full == current else "requires_change") if must_raise else "met",
         }
-    if evening_checkpoint is not None:
-        constraints["evening_soc"] = {
-            "minimum_soc": evening_required_soc,
-            "tolerance_soc": EVENING_SOC_TOLERANCE,
-            "current_soc": reference[0]["evening_soc"],
-            "proposed_soc": evaluate(full)[0]["evening_soc"],
-            "current_worst_soc": evening_soc(current),
-            "proposed_worst_soc": evening_soc(full),
-            "status": (("unreachable" if full == current else "requires_change")
-                       if must_raise_evening else "met"),
-        }
-    return plans, len(cache), constraints
+    return plans, len(cache), constraint
 
 
 def comparison(hours, current, initial, limits, config, *, night_hours, stress_hours_profiles=(),
-               checkpoint=None, required_soc=None, evening_checkpoint=None,
-               evening_required_soc=None):
-    plans, evaluated, constraints = optimize(
+               checkpoint=None, required_soc=None):
+    plans, evaluated, constraint = optimize(
         hours, current, initial, limits, config, night_hours=night_hours,
-        stress_hours_profiles=stress_hours_profiles, checkpoint=checkpoint, required_soc=required_soc,
-        evening_checkpoint=evening_checkpoint, evening_required_soc=evening_required_soc)
+        stress_hours_profiles=stress_hours_profiles, checkpoint=checkpoint, required_soc=required_soc)
     results = {}
     for name, periods in plans.items():
         results[name] = {"periods": [period.record() for period in periods],
-                         **simulate(hours, periods, initial, limits, config, detail=True,
-                                    checkpoint=checkpoint, evening_checkpoint=evening_checkpoint)}
+                         **simulate(hours, periods, initial, limits, config, detail=True, checkpoint=checkpoint)}
     baseline = results["current"]
     for result in results.values():
         for key in ("net_cost_eur", "objective_eur", "peak_import_kwh", "grid_charge_kwh", "loss_kwh"):
@@ -415,4 +363,4 @@ def comparison(hours, current, initial, limits, config, *, night_hours, stress_h
         "proposed_aligned": required.issubset(period.hour for period in plans["full"]),
     }
     return {"strategies": results, "evaluated_plans": evaluated, "tariff_alignment": alignment,
-            **constraints}
+            **({"night_soc": constraint} if constraint else {})}
