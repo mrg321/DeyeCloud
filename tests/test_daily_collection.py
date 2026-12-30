@@ -350,8 +350,9 @@ class PrivateStoreTests(Offline):
             commit_call = next(call for call in http.call_args_list if call.args[0] == "POST" and call.args[1].endswith("/git/commits"))
             self.assertEqual(commit_call.kwargs["json"]["parents"], ["a" * 40])
         with patch("requests.sessions.Session.request", side_effect=self.init_responses(private=False)) as http:
-            with self.assertRaises(PrivateStoreError):
+            with self.assertRaises(PrivateStoreError) as error:
                 GitHubPrivateStore("example/DeyeCloud-data", FAKE, public_repository="example/DeyeCloud")
+            self.assertEqual(str(error.exception), "DESTINATION_NOT_PRIVATE")
             self.assertEqual(http.call_count, 1)
 
     def test_identical_blobs_are_noop_and_untrusted_paths_rejected(self):

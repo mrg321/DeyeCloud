@@ -66,6 +66,9 @@ class GitHubPrivateStore:
             if response.get("truncated"):
                 raise PrivateStoreError("PRIVATE_TREE_TOO_LARGE")
             self.entries = {entry["path"]: entry for entry in response["tree"]}
+        except PrivateStoreError:
+            self.close()
+            raise
         except Exception:
             self.close()
             raise PrivateStoreError("PRIVATE_STORE_INIT_FAILED") from None
