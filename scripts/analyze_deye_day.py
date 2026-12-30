@@ -317,10 +317,10 @@ def run(store, day, *, dry_run=False):
         if not isinstance(night_settings, dict):
             raise ValueError("INVALID_NIGHT_SOC_SETTINGS")
         installation = {**(installation or {}), **night_settings}
-    daily = store.read(f"daily/{day}")
-    intraday = store.read(f"intraday/{day}")
-    snapshot = store.read(f"evening/{day - timedelta(days=1)}")
-    recommendation = store.read(f"recommendations/{day}")
+    daily = store.read(f"daily/{day}.json")
+    intraday = store.read(f"intraday/{day}.json")
+    snapshot = store.read(f"evening/{day - timedelta(days=1)}.json")
+    recommendation = store.read(f"recommendations/{day}.json")
     if recommendation is not None and recommendation.get("date") != str(day):
         recommendation = None
     config = settings(installation, require_installation=True)
@@ -350,13 +350,13 @@ def run(store, day, *, dry_run=False):
                       "issued_comparison_status": "unavailable", "issues": [str(error)]}
 
     title = ISSUE_PREFIX + str(day)
-    existing = store.read(f"retrospectives/{day}") or {}
+    existing = store.read(f"retrospectives/{day}.json") or {}
     if not dry_run:
         workbook = report_workbook(day, daily or {}, intraday or {}, recommendation, report)
         issue = store.upsert_issue(title, issue_body(report), existing.get("issue_number"))
         report["issue_number"], report["issue_url"] = issue["number"], issue["url"]
         workbook = add_retrospective_sheet(workbook, report)
-        store.publish({f"retrospectives/{day}": report,
+        store.publish({f"retrospectives/{day}.json": report,
                        f"reports/closed/{day}.xlsx": workbook})
         return "RECORDED_" + report["status"].upper()
     return "DRY_RUN_COMPLETED"

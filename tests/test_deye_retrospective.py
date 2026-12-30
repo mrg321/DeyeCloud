@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from analyze_deye_day import analyze_day, hourly_energy, report_workbook, run
 from deye_history_quality import MADRID, day_bounds
+from deye_private_store import valid_data_path, valid_workbook_path
 from deye_tou import Period
 from deye_workbook import SHEET_NS, add_retrospective_sheet
 from recommend_deye import settings
@@ -80,6 +81,8 @@ class MemoryStore:
         self.issue = None
 
     def read(self, path):
+        if not valid_data_path(path):
+            raise ValueError("PRIVATE_PATH_INVALID")
         return deepcopy(self.entries.get(path))
 
     def upsert_issue(self, title, body, issue_number=None):
@@ -90,6 +93,8 @@ class MemoryStore:
         return {"number": self.issue["number"], "url": self.issue["url"]}
 
     def publish(self, changes):
+        if any(not (valid_data_path(path) or valid_workbook_path(path)) for path in changes):
+            raise ValueError("PRIVATE_PATH_INVALID")
         self.entries.update(deepcopy(changes))
 
 
@@ -153,18 +158,18 @@ class RetrospectiveTests(unittest.TestCase):
                 "battery_kw": 3, "verified_device_minimum_soc": 30,
                 "tou_search_passes": 1, "targets": [30, 60],
             },
-            f"daily/{DAY}": daily,
-            f"intraday/{DAY}": intraday,
-            f"evening/{DAY - timedelta(days=1)}": snapshot(DAY - timedelta(days=1)),
-            f"recommendations/{DAY}": issued_report(),
+            f"daily/{DAY}.json": daily,
+            f"intraday/{DAY}.json": intraday,
+            f"evening/{DAY - timedelta(days=1)}.json": snapshot(DAY - timedelta(days=1)),
+            f"recommendations/{DAY}.json": issued_report(),
         }
         store = MemoryStore(entries)
         self.assertEqual(run(store, DAY, dry_run=True), "DRY_RUN_COMPLETED")
         self.assertIsNone(store.issue)
-        self.assertNotIn(f"retrospectives/{DAY}", store.entries)
+        self.assertNotIn(f"retrospectives/{DAY}.json", store.entries)
         self.assertEqual(run(store, DAY), "RECORDED_COMPLETE")
         self.assertEqual(run(store, DAY), "RECORDED_COMPLETE")
-        report = store.entries[f"retrospectives/{DAY}"]
+        report = store.entries[f"retrospectives/{DAY}.json"]
         self.assertEqual(report["issue_number"], 42)
         self.assertEqual(store.issue["title"], f"Deye retrospective optimization · {DAY}")
         self.assertIn(f"reports/closed/{DAY}.xlsx", store.entries)
