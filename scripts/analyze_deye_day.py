@@ -266,6 +266,28 @@ def issue_body(report):
     ]
     if report.get("issues"):
         lines.extend(["", "**Limitaciones:** " + ", ".join(report["issues"])])
+    lines.extend(["", "## Comparación de costes", "",
+                  "Coste neto modelado (importación menos crédito por exportación); la diferencia es "
+                  "óptimo menos propuesta, por lo que un valor negativo mejora la propuesta.",
+                  "", "| Escenario | Coste neto (EUR) | Diferencia frente a propuesta (EUR) |",
+                  "|---|---:|---:|"])
+    issued = report.get("issued_simulation")
+    lines.append("| Propuesta emitida | " +
+                 (f"{issued['net_cost_eur']:.4f} | 0.0000 |" if issued else "no disponible | no disponible |"))
+    for name, strategy in report.get("optimizations", {}).items():
+        label = "Óptimo alineado con tarifas" if name == "tariff_aligned" else "Óptimo sin alineación tarifaria"
+        delta = strategy.get("cost_delta_vs_issued_eur")
+        lines.append(f"| {label} | {strategy['optimal']['net_cost_eur']:.4f} | "
+                     f"{f'{delta:+.4f}' if delta is not None else 'no disponible'} |")
+    lines.extend(["", "La diferencia de objetivo incluye el valor terminal estimado de la batería; "
+                  "el ahorro de objetivo frente a la propuesta es distinto del cambio en coste neto."])
+    if report.get("issued_periods"):
+        lines.extend(["", "## Propuesta emitida", "",
+                      "| Inicio | SOC objetivo (%) | Carga de red | Potencia (W) |",
+                      "|---|---:|:---:|---:|"])
+        lines.extend(f"| {period['time']} | {period['soc']} | "
+                     f"{'ON' if period['enableGridCharge'] else 'OFF'} | {period['power']} |"
+                     for period in report["issued_periods"])
     for name, strategy in report.get("optimizations", {}).items():
         optimum = strategy["optimal"]
         lines.extend([
@@ -277,7 +299,7 @@ def issue_body(report):
             f"- Cumple reserva física: {'sí' if strategy['feasible'] else 'no'}",
             f"- Coste modelado con la configuración aplicada: {strategy['current']['net_cost_eur']:.4f} EUR",
             f"- Coste modelado óptimo: {optimum['net_cost_eur']:.4f} EUR",
-            f"- Ahorro estimado frente a la recomendación emitida: "
+            f"- Mejora del objetivo frente a la propuesta emitida (incluye valor terminal): "
             f"{strategy.get('saving_vs_issued_eur', 'no disponible')} EUR",
             "",
             "| Inicio | SOC objetivo (%) | Carga de red | Potencia (W) |",
@@ -293,6 +315,8 @@ def issue_body(report):
                       "|---|---|---:|---:|"])
         lines.extend(f"| {row['hour']} | {row['band']} | {row['load_kwh']:.3f} | {row['pv_kwh']:.3f} |"
                      for row in report["hourly"])
+        lines.append(f"| **Total** |  | **{sum(row['load_kwh'] for row in report['hourly']):.3f}** | "
+                     f"**{sum(row['pv_kwh'] for row in report['hourly']):.3f}** |")
     return "\n".join(lines)
 
 
