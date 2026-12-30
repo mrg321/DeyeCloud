@@ -20,6 +20,7 @@ PUBLIC_FILES = frozenset({
     "config/recommendation.example.json", "scripts/recommend_deye.py",
     "tests/test_recommend_deye.py", "docs/recommendation-readonly.md",
     "scripts/deye_tou.py", "scripts/deye_revision.py", "tests/test_deye_tou.py",
+    "scripts/analyze_deye_day.py", "tests/test_deye_retrospective.py",
     "config/deye-approval.workflow.example.json", "scripts/approve_deye.py",
     "tests/test_approve_deye.py", "docs/approval.md", "scripts/Invoke-DeyeWorkflowSimulation.ps1",
     "scripts/Install-DeyeApprovalWorkflow.ps1",

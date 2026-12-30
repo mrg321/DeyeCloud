@@ -162,6 +162,22 @@ class TouTests(TestCase):
         self.assertNotEqual([p["time"] for p in result["full"]["periods"]],
                             ["0000", "0800", "1000", "1400", "1800", "2200"])
 
+    def test_hindsight_mode_can_ignore_tariff_boundaries_and_savings_gate(self):
+        rows = tou_hours(self.day, [0.5] * 8 + [2] * 16, weather(self.day), self.config)
+        constrained = comparison(rows, self.periods, 80, self.limits, self.config,
+                                 night_hours=set(), require_savings=False)
+        unconstrained = comparison(rows, self.periods, 80, self.limits, self.config,
+                                   night_hours=set(), enforce_tariff_alignment=False,
+                                   require_savings=False, enforce_peak_charge_policy=False)
+        required = {"0000", "0800", "1000", "1400", "1800", "2200"}
+        self.assertTrue(required <= {row["time"] for row in
+                                     constrained["strategies"]["full"]["periods"]})
+        self.assertFalse(unconstrained["tariff_alignment"]["alignment_enforced"])
+        self.assertFalse(unconstrained["tariff_alignment"]["peak_charge_policy_enforced"])
+        self.assertEqual(unconstrained["tariff_alignment"]["required_starts"],
+                         ["0000", "0800", "1000", "1400", "1800", "2200"])
+        self.assertEqual(len(unconstrained["strategies"]["full"]["periods"]), 6)
+
     def test_reduces_unnecessary_grid_charge(self):
         self.periods = (Period(0, 100, True, 8000), Period(5, 100, True, 8000), *self.periods[2:])
         result = self.compare([0.3] * 24, sunny=True, initial=30)

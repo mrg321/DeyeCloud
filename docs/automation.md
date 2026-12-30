@@ -79,6 +79,46 @@ timeout de 15 minutos. GitHub no garantiza conservar una cola ilimitada de
 ejecuciones pendientes; la recuperación se basa en la ventana solapada y el
 backfill manual, no en el número de disparos de cron.
 
+## Revisión retrospectiva diaria
+
+Con `DEYE_RETROSPECTIVE_ENABLED=true`, después de recopilar y generar la
+recomendación para el día siguiente, el workflow evalúa el último día cerrado.
+`scripts/analyze_deye_day.py` acepta `--date YYYY-MM-DD` para revisar un día
+concreto; por defecto usa ayer en `Europe/Madrid`. La entrada se lee del
+repositorio privado: `daily/`, `intraday/`, `evening/<día-anterior>.json` y la
+recomendación ya guardada en `recommendations/<día>.json`.
+
+La reproducción usa la potencia medida para integrar cada hora, normalizada al
+total diario informado. Cada hora necesita al menos 45 minutos cubiertos y los
+intervalos entre muestras no pueden superar 10 minutos. La integral de potencia
+también debe quedar entre el 65 % y el 135 % del total diario; si no, produce un
+resultado `abstain` con la causa. Conserva los timestamps con offset local para
+distinguir las horas repetidas del cambio de horario. El modelo
+compara el mínimo encontrado por la búsqueda de periodos existente en dos modos:
+con inicios alineados a los límites tarifarios y con inicios libres. Ambos
+mantienen los límites físicos y operativos de batería. El modo alineado también
+conserva la política existente de no añadir carga de red en punta; el modo libre
+no impone esa regla y deja que las tarifas determinen si conviene. Los costes son
+estimaciones del modelo y no sustituyen la factura; la búsqueda existente es
+heurística, no una prueba de mínimo global. Se
+prefieren las tarifas/configuración guardadas en los datos originales de la
+recomendación evaluada. Si no existen, se usa la configuración privada actual y
+se marca el resultado parcial para dejar constancia de esa limitación.
+
+El proceso actualiza un issue por fecha y guarda el resultado como
+`retrospectives/YYYY-MM-DD.json`. También genera
+`reports/closed/YYYY-MM-DD.xlsx`, conserva la pestaña `Recommendation` y añade
+`Retrospective` con los dos planes y el detalle horario. Si no existe una
+recomendación TOU guardada de seis periodos, calcula los dos óptimos pero marca
+la comparación con la recomendación como no disponible.
+
+Los issues contienen telemetría y se crean exclusivamente en el repositorio
+privado `DeyeCloud-data`. La GitHub App/token debe tener `Contents: write` e
+`Issues: write` en ese repositorio. La feature permanece desactivada hasta
+habilitar la variable `DEYE_RETROSPECTIVE_ENABLED`. El input manual
+`retrospective_dry_run` evalúa datos existentes sin recopilar ni publicar;
+`recommendation_dry_run` también ejecuta esta revisión en modo de solo lectura.
+
 ## Autenticación y permisos mínimos
 
 El cliente conserva Windows Credential Manager como origen predeterminado local.
@@ -157,8 +197,9 @@ DeyeCloud-data/                   # privado, rama main
   consumption/YYYY-MM-DD.json     # consumo, compra y exportación reportados
   evening/YYYY-MM-DD.json         # instantánea parcial para planificar el día siguiente
   reports/evening/YYYY-MM-DD.xlsx # libro de la instantánea parcial
-  reports/closed/YYYY-MM-DD.xlsx  # libro del lote, por última fecha consultada
+  reports/closed/YYYY-MM-DD.xlsx  # informe del día, con Recommendation y Retrospective
   reports/combined/YYYY-MM-DD.xlsx # libro del workflow, por fecha de captura
+  retrospectives/YYYY-MM-DD.json  # comparación retrospectiva y número del issue
   parameters/latest.json         # parámetros leídos; puntos no admitidos diferenciados
   state/collection.json           # última ventana consultada y hashes de originales
 ```

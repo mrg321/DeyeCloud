@@ -366,6 +366,26 @@ class PrivateStoreTests(Offline):
                 with self.assertRaises(PrivateStoreError):
                     store.publish({path: value})
             self.assertEqual(http.call_count, 4)
+        self.assertTrue(valid_data_path("retrospectives/2026-10-25.json"))
+
+    def test_issue_upsert_is_private_and_idempotent(self):
+        private = {"private": True, "visibility": "private"}
+        new_issue = {"number": 17, "html_url": "https://example.invalid/issues/17",
+                     "title": "Deye retrospective optimization · 2026-10-25", "body": "report"}
+        responses = self.init_responses() + [
+            response(private), response([], 200), response(new_issue, 201),
+            response(private), response(new_issue), response({"number": 17,
+                "html_url": new_issue["html_url"], "title": new_issue["title"], "body": "updated"}),
+        ]
+        with patch("requests.sessions.Session.request", side_effect=responses) as http:
+            store = GitHubPrivateStore("example/DeyeCloud-data", FAKE, public_repository="example/DeyeCloud")
+            self.addCleanup(store.close)
+            created = store.upsert_issue(new_issue["title"], "report")
+            updated = store.upsert_issue(new_issue["title"], "updated", created["number"])
+            self.assertEqual(created, {"number": 17, "url": new_issue["html_url"]})
+            self.assertEqual(updated["number"], created["number"])
+            self.assertEqual(http.call_args.args[0], "PATCH")
+            self.assertEqual(http.call_args.kwargs["json"], {"body": "updated"})
 
     def test_conflict_has_no_force_or_blind_retry_and_sensitive_errors_are_sanitized(self):
         private = {"private": True, "visibility": "private"}
@@ -414,15 +434,25 @@ class WorkflowTests(unittest.TestCase):
         recalculate = workflow["on"]["workflow_dispatch"]["inputs"]["recalculate_recommendation"]
         self.assertEqual(recalculate["type"], "boolean")
         self.assertFalse(recalculate["default"])
+        retrospective_dry_run = workflow["on"]["workflow_dispatch"]["inputs"]["retrospective_dry_run"]
+        self.assertEqual(retrospective_dry_run["type"], "boolean")
+        self.assertFalse(retrospective_dry_run["default"])
         self.assertFalse(workflow["concurrency"]["cancel-in-progress"])
         job = workflow["jobs"]["collect"]
         self.assertEqual(job["permissions"], {"contents": "read"})
         self.assertEqual(job["timeout-minutes"], 15)
+        self.assertIn("test_deye_retrospective.py", " ".join(
+            step.get("run", "") for step in job["steps"]))
         collector = next(step for step in job["steps"] if "scripts/collect_deye_daily.py" in step.get("run", ""))
-        recommendation = job["steps"][-1]
+        retrospective = next(step for step in job["steps"] if "scripts/analyze_deye_day.py" in step.get("run", ""))
         self.assertEqual(collector["env"]["DEYE_COLLECTION_MODE"], "combined")
         self.assertIn("!inputs.recommendation_dry_run", collector["if"])
-        self.assertIn("scripts/recommend_deye.py", recommendation["run"])
+        self.assertIn("scripts/analyze_deye_day.py", retrospective["run"])
+        self.assertIn("DEYE_RETROSPECTIVE_ENABLED", retrospective["if"])
+        self.assertIn("DEYE_RETROSPECTIVE_DRY_RUN", retrospective["env"])
+        self.assertIn("scripts/recommend_deye.py",
+                      next(step for step in job["steps"] if "scripts/recommend_deye.py" in step.get("run", ""))["run"])
+        recommendation = next(step for step in job["steps"] if "scripts/recommend_deye.py" in step.get("run", ""))
         self.assertIn("DEYE_RECOMMENDATION_ENABLED", recommendation["if"])
         self.assertEqual(set(recommendation["env"]),
                          {"DEYE_RECOMMENDATION_ENABLED", "DEYE_RECOMMENDATION_DRY_RUN",
@@ -444,7 +474,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(job["steps"][0]["with"]["persist-credentials"])
         app = next(step for step in job["steps"] if step.get("id") == "app-token")
         self.assertEqual(app["with"]["repositories"], "DeyeCloud-data")
-        self.assertIn("inputs.recommendation_dry_run && 'read' || 'write'", app["with"]["permission-contents"])
+        self.assertIn("inputs.recommendation_dry_run || inputs.retrospective_dry_run",
+                      app["with"]["permission-contents"])
+        self.assertIn("vars.DEYE_RETROSPECTIVE_ENABLED != 'true'", app["with"]["permission-issues"])
 
 
 if __name__ == "__main__":

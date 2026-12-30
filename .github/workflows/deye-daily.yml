@@ -12,6 +12,11 @@
           "description": "Recalcular la recomendación y sustituir el informe guardado",
           "type": "boolean",
           "default": false
+        },
+        "retrospective_dry_run": {
+          "description": "Evaluar datos privados existentes sin recopilar ni escribir",
+          "type": "boolean",
+          "default": false
         }
       }
     }
@@ -39,6 +44,7 @@
         {"name": "Install collector dependencies", "run": "python -m pip install --disable-pip-version-check -r requirements-actions.txt"},
         {"name": "Check public tree and Git history", "run": "python -B scripts/check_publication.py"},
         {"name": "Run offline collector tests", "run": "python -B -m unittest discover -s tests -p test_daily_collection.py -q"},
+        {"name": "Run offline retrospective tests", "run": "python -B -m unittest discover -s tests -p test_deye_retrospective.py -q"},
         {
           "name": "Run offline recommendation tests",
           "if": "${{ vars.DEYE_RECOMMENDATION_ENABLED == 'true' || inputs.recommendation_dry_run }}",
@@ -54,13 +60,14 @@
             "private-key": "${{ secrets.DEYE_DATA_APP_PRIVATE_KEY }}",
             "owner": "${{ vars.DEYE_DATA_OWNER || github.repository_owner }}",
             "repositories": "DeyeCloud-data",
-            "permission-contents": "${{ inputs.recommendation_dry_run && 'read' || 'write' }}",
+            "permission-contents": "${{ (inputs.recommendation_dry_run || inputs.retrospective_dry_run) && 'read' || 'write' }}",
+            "permission-issues": "${{ (inputs.recommendation_dry_run || inputs.retrospective_dry_run || vars.DEYE_RETROSPECTIVE_ENABLED != 'true') && 'read' || 'write' }}",
             "skip-token-revoke": false
           }
         },
         {
           "name": "Synchronize private Actions configuration",
-          "if": "${{ !inputs.recommendation_dry_run }}",
+          "if": "${{ !inputs.recommendation_dry_run && !inputs.retrospective_dry_run }}",
           "run": "python -B scripts/sync_deye_private.py",
           "env": {
             "DEYE_DATA_REPOSITORY": "${{ vars.DEYE_DATA_OWNER || github.repository_owner }}/DeyeCloud-data",
@@ -81,7 +88,7 @@
         },
         {
           "name": "Collect and atomically update private data",
-          "if": "${{ !inputs.recommendation_dry_run }}",
+          "if": "${{ !inputs.recommendation_dry_run && !inputs.retrospective_dry_run }}",
           "run": "python -B scripts/collect_deye_daily.py",
           "env": {
             "DEYE_AUTOMATION_ENABLED": "${{ vars.DEYE_AUTOMATION_ENABLED }}",
@@ -97,7 +104,7 @@
         },
         {
           "name": "Forecast and record a read-only recommendation",
-          "if": "${{ vars.DEYE_RECOMMENDATION_ENABLED == 'true' || inputs.recommendation_dry_run }}",
+          "if": "${{ (vars.DEYE_RECOMMENDATION_ENABLED == 'true' || inputs.recommendation_dry_run) && !inputs.retrospective_dry_run }}",
           "timeout-minutes": 3,
           "run": "python -B scripts/recommend_deye.py",
           "env": {
@@ -106,6 +113,18 @@
             "DEYE_RECOMMENDATION_DRY_RUN": "${{ inputs.recommendation_dry_run }}",
             "DEYE_RECALCULATE_RECOMMENDATION": "${{ inputs.recalculate_recommendation }}",
             "DEYE_APPROVAL_ENABLED": "${{ vars.DEYE_APPROVAL_ENABLED }}",
+            "DEYE_DATA_REPOSITORY": "${{ vars.DEYE_DATA_OWNER || github.repository_owner }}/DeyeCloud-data",
+            "DEYE_DATA_TOKEN": "${{ vars.DEYE_DATA_AUTH_MODE == 'pat' && secrets.DEYE_DATA_TOKEN || steps.app-token.outputs.token }}"
+          }
+        },
+        {
+          "name": "Replay yesterday and publish retrospective results",
+          "if": "${{ vars.DEYE_RETROSPECTIVE_ENABLED == 'true' || inputs.recommendation_dry_run || inputs.retrospective_dry_run }}",
+          "timeout-minutes": 5,
+          "run": "python -B scripts/analyze_deye_day.py",
+          "env": {
+            "DEYE_RETROSPECTIVE_ENABLED": "${{ vars.DEYE_RETROSPECTIVE_ENABLED }}",
+            "DEYE_RETROSPECTIVE_DRY_RUN": "${{ inputs.recommendation_dry_run || inputs.retrospective_dry_run }}",
             "DEYE_DATA_REPOSITORY": "${{ vars.DEYE_DATA_OWNER || github.repository_owner }}/DeyeCloud-data",
             "DEYE_DATA_TOKEN": "${{ vars.DEYE_DATA_AUTH_MODE == 'pat' && secrets.DEYE_DATA_TOKEN || steps.app-token.outputs.token }}"
           }
