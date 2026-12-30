@@ -32,6 +32,7 @@ def valid_data_path(path):
     return bool(re.fullmatch(
         r"(?:config/(?:installation|recommendation|night_soc)\.json|state/collection\.json|parameters/latest\.json|"
         r"originals/[a-f0-9]{64}\.json|(?:daily|intraday|consumption|evening|recommendations|approvals/current)/\d{4}-\d{2}-\d{2}\.json|"
+        r"retrospectives/\d{4}-\d{2}-\d{2}\.json|"
         r"approvals/(?:proposals|decisions|executions|revisions)/\d{4}-\d{2}-\d{2}/[a-f0-9]{64}\.json|"
         r"state/inverter-locks/[a-f0-9]{64}\.json)", path))
 
@@ -165,6 +166,29 @@ class GitHubPrivateStore:
         if not valid_workbook_path(path):
             raise PrivateStoreError("PRIVATE_PATH_INVALID")
         return self._read_blob(path)
+
+    def upsert_issue(self, title, body, issue_number=None):
+        if not isinstance(title, str) or not title or len(title) > 256 or not isinstance(body, str):
+            raise PrivateStoreError("ISSUE_CONTENT_INVALID")
+        self.verify_private()
+        issue = None
+        if type(issue_number) is int and issue_number > 0:
+            issue = self._request("GET", f"/issues/{issue_number}", missing_ok=True)
+            if issue is not None and (issue.get("title") != title or "pull_request" in issue):
+                raise PrivateStoreError("ISSUE_IDENTITY_MISMATCH")
+        if issue is None:
+            issues = self._request(
+                "GET", "/issues?state=all&sort=created&direction=desc&per_page=100")
+            issue = next((item for item in issues
+                          if item.get("title") == title and "pull_request" not in item), None)
+        if issue is None:
+            issue = self._request("POST", "/issues", {"title": title, "body": body})
+        elif issue.get("body") != body:
+            issue = self._request("PATCH", f"/issues/{issue['number']}", {"body": body})
+        number, url = issue.get("number"), issue.get("html_url")
+        if type(number) is not int or not isinstance(url, str):
+            raise PrivateStoreError("ISSUE_RESPONSE_INVALID")
+        return {"number": number, "url": url}
 
     def _read_blob(self, path):
         entry = self.entries.get(path)

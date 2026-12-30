@@ -35,8 +35,11 @@ Los valores de las pruebas son ficticios y no proceden de las credenciales de Wi
 | `docs/automation.md` | Arquitectura, límites y puesta en marcha; sin valores reales de Secrets o configuración |
 | `scripts/collect_deye_daily.py` | Recopilación de lectura, validación y construcción de transacción privada |
 | `scripts/deye_private_store.py` | Destino privado obligatorio y actualización atómica; sin credenciales embebidas |
+| `scripts/analyze_deye_day.py` | Reproducción histórica desde el repositorio privado; issues solo en destino privado |
 | `scripts/check_publication.py` | Revisión de archivos, índice e historial; nunca imprime valores detectados |
 | `tests/test_daily_collection.py` | Respuestas simuladas y persistencia en memoria; sin MCP ni red real |
+| `tests/test_deye_retrospective.py` | Telemetría y issues ficticios en memoria; sin red ni credenciales |
+| `tests/test_deye_tou.py` | Simulación de carga, tarifas y periodos con fixtures; sin red ni credenciales |
 | `tests/test_publication.py` | Historial y secretos sintéticos en repositorios temporales de prueba |
 | `config/recommendation.example.json` | Valores de ejemplo y calendario público |
 | `docs/recommendation-readonly.md` | Flujo de cálculo, despliegue y ejemplo ficticio |

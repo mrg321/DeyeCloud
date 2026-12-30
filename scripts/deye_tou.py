@@ -160,7 +160,8 @@ def tariff_boundaries(hours, config):
 
 
 def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_profiles=(),
-             checkpoint=None, required_soc=None, revision=None):
+             checkpoint=None, required_soc=None, revision=None, enforce_tariff_alignment=True,
+             require_savings=True, enforce_peak_charge_policy=True):
     """Coordinate search from current, tariff and night-only configurations."""
     scenarios = [hours] + [
         [replace(row, load=row.load * (1 + load * cfg["load_uncertainty"]),
@@ -195,7 +196,7 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
     reference = evaluate(current)
     peak_hours = {row.hour for row in hours if row.band == "peak"}
     tariff = [start for start, _, _ in cfg["weekday_periods"]]
-    required_starts = tariff_boundaries(hours, cfg)
+    required_starts = tariff_boundaries(hours, cfg) if enforce_tariff_alignment else set()
     if len(required_starts) > len(current):
         raise ValueError("TOU_TARIFF_PERIODS_EXCEED_SLOTS")
 
@@ -209,11 +210,12 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
             [period.hour for period in plan], hour) - 1].grid}
 
     def operational_failure(plan):
-        if not aligned(plan):
+        if enforce_tariff_alignment and not aligned(plan):
             return "TOU_TARIFF_ALIGNMENT_REQUIRED"
         if any(period.soc < minimum for period in plan):
             return "TOU_TARGET_BELOW_RESERVE"
-        if peak_charge_windows(plan) - peak_charge_windows(current):
+        if (enforce_peak_charge_policy
+                and peak_charge_windows(plan) - peak_charge_windows(current)):
             return "TOU_NEW_PEAK_GRID_CHARGE"
         outcomes = evaluate(plan)
         # A measured SOC can already be below reserve. Only consider plans
@@ -240,6 +242,8 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
             return not must_raise and not must_align
         if operational_failure(plan):
             return False
+        if not require_savings:
+            return True
         if must_raise or must_align:
             return True
         outcomes = evaluate(plan)
@@ -291,9 +295,11 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
         p = plan[i]
         previous = plan[i - 1].hour + 1 if i else 0
         following = plan[i + 1].hour if i < 5 else 24
-        if p.hour in required_starts:
+        if enforce_tariff_alignment and p.hour in required_starts:
             hours_to_try = (p.hour,)
         elif required_starts:
+            hours_to_try = range(previous, following)
+        elif not enforce_tariff_alignment:
             hours_to_try = range(previous, following)
         else:
             hours_to_try = sorted({p.hour, p.hour - 1, p.hour + 1, *tariff})
@@ -304,7 +310,7 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
                         continue
                     for grid in (False, True):
                         changed = plan[:i] + (replace(p, hour=hour, soc=soc, grid=grid),) + plan[i + 1:]
-                        if grid:
+                        if grid and enforce_peak_charge_policy:
                             end = changed[(i + 1) % 6].hour
                             covered = {(hour + offset) % 24 for offset in range((end - hour) % 24)}
                             if covered & peak_hours:
@@ -338,10 +344,13 @@ def optimize(hours, current, initial, limits, cfg, *, night_hours, stress_hours_
 
 
 def comparison(hours, current, initial, limits, config, *, night_hours, stress_hours_profiles=(),
-               checkpoint=None, required_soc=None):
+               checkpoint=None, required_soc=None, enforce_tariff_alignment=True,
+               require_savings=True, enforce_peak_charge_policy=True):
     plans, evaluated, constraint = optimize(
         hours, current, initial, limits, config, night_hours=night_hours,
-        stress_hours_profiles=stress_hours_profiles, checkpoint=checkpoint, required_soc=required_soc)
+        stress_hours_profiles=stress_hours_profiles, checkpoint=checkpoint, required_soc=required_soc,
+        enforce_tariff_alignment=enforce_tariff_alignment, require_savings=require_savings,
+        enforce_peak_charge_policy=enforce_peak_charge_policy)
     results = {}
     for name, periods in plans.items():
         results[name] = {"periods": [period.record() for period in periods],
@@ -361,6 +370,8 @@ def comparison(hours, current, initial, limits, config, *, night_hours, stress_h
         "required_starts": [f"{hour:02d}00" for hour in sorted(required)],
         "current_aligned": required.issubset(period.hour for period in current),
         "proposed_aligned": required.issubset(period.hour for period in plans["full"]),
+        "alignment_enforced": enforce_tariff_alignment,
+        "peak_charge_policy_enforced": enforce_peak_charge_policy,
     }
     return {"strategies": results, "evaluated_plans": evaluated, "tariff_alignment": alignment,
             **({"night_soc": constraint} if constraint else {})}

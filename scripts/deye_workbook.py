@@ -172,6 +172,99 @@ def add_recommendation_sheet(workbook, report):
     return output.getvalue()
 
 
+def retrospective_rows(report):
+    rows = [
+        ("Field", "Value"),
+        ("Target date (Madrid)", report["date"]),
+        ("Analysis status", report["status"]),
+        ("Data quality", report.get("data_quality")),
+        ("Opening battery SOC (%)", report.get("opening_soc")),
+        ("Reported household consumption (kWh)", report.get("observed", {}).get("consumption_kwh")),
+        ("Reported PV production (kWh)", report.get("observed", {}).get("production_kwh")),
+        ("Reported grid purchase (kWh)", report.get("observed", {}).get("grid_purchase_kwh")),
+        ("Issued recommendation comparison", report.get("issued_comparison_status")),
+        ("Issue URL", report.get("issue_url")),
+        ("Issues", ", ".join(report.get("issues", []))),
+    ]
+    for name, strategy in report.get("optimizations", {}).items():
+        optimum = strategy["optimal"]
+        rows.extend([
+            (),
+            ("Optimization", name),
+            ("Tariff-boundary constraint", strategy["tariff_alignment"]),
+            ("Physical constraints feasible", strategy["feasible"]),
+            ("Peak grid-charge restriction",
+             strategy["tariff_alignment_result"]["peak_charge_policy_enforced"]),
+            ("Modeled current cost (EUR)", strategy["current"]["net_cost_eur"]),
+            ("Modeled optimal cost (EUR)", optimum["net_cost_eur"]),
+            ("Adjusted optimal objective (EUR)", optimum["objective_eur"]),
+            ("Estimated saving vs current schedule (EUR)",
+             strategy["current"]["objective_eur"] - optimum["objective_eur"]),
+            ("Estimated saving vs issued recommendation (EUR)",
+             strategy.get("saving_vs_issued_eur")),
+            ("Grid-to-battery energy (kWh)", optimum["grid_charge_kwh"]),
+            ("Grid import (kWh)", optimum["import_kwh"]),
+            ("Final SOC (%)", optimum["final_soc"]),
+            ("Period start", "SOC (%)", "Grid charge", "Power (W)"),
+        ])
+        rows.extend((period["time"], period["soc"],
+                     "ON" if period["enableGridCharge"] else "OFF", period["power"])
+                    for period in optimum["periods"])
+        rows.append(("Hour Madrid", "Tariff", "Load (kWh)", "PV (kWh)",
+                     "Grid import (kWh)", "SOC start (%)", "SOC end (%)", "Cost (EUR)"))
+        rows.extend((hour["hour"], hour["band"], hour["load_kwh"], hour["pv_kwh"],
+                     hour["import_kwh"], hour["soc_start"], hour["soc_end"], hour["cost_eur"])
+                    for hour in optimum["hours"])
+    return rows
+
+
+def add_retrospective_sheet(workbook, report):
+    """Add or refresh a retrospective sheet without changing Recommendation."""
+    sheet = worksheet(retrospective_rows(report)).encode("utf-8")
+    output = BytesIO()
+    with ZipFile(BytesIO(workbook)) as source:
+        book = source.read("xl/workbook.xml").decode("utf-8")
+        relationships = source.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+        existing = re.search(
+            r'<sheet name="Retrospective" sheetId="(\d+)" r:id="([^"]+)"', book)
+        relationship_rows = re.findall(
+            r'<Relationship Id="([^"]+)"[^>]*Target="([^"]+)"', relationships)
+        if existing:
+            sheet_id, rel_id = int(existing[1]), existing[2]
+            target = next((path for identity, path in relationship_rows if identity == rel_id), None)
+            if target is None:
+                raise ValueError("RETROSPECTIVE_WORKSHEET_RELATIONSHIP_MISSING")
+            part = "xl/" + target.lstrip("/")
+            if source.read(part) == sheet:
+                return workbook
+        else:
+            sheet_ids = [int(value) for value in re.findall(r'<sheet name="[^"]+" sheetId="(\d+)"', book)]
+            relationship_ids = [int(value) for value in re.findall(r'Id="rId(\d+)"', relationships)]
+            sheet_id = max(sheet_ids, default=0) + 1
+            rel_id = "rId" + str(max(relationship_ids, default=0) + 1)
+            part = f"xl/worksheets/sheet{sheet_id}.xml"
+
+        updates = {part: sheet}
+        if not existing:
+            updates["xl/workbook.xml"] = book.replace(
+                "</sheets>", f'<sheet name="Retrospective" sheetId="{sheet_id}" r:id="{rel_id}"/></sheets>')
+            updates["xl/_rels/workbook.xml.rels"] = relationships.replace(
+                "</Relationships>",
+                f'<Relationship Id="{rel_id}" Type="{OFFICE_REL}/worksheet" '
+                f'Target="worksheets/sheet{sheet_id}.xml"/></Relationships>')
+            content_types = source.read("[Content_Types].xml").decode("utf-8")
+            updates["[Content_Types].xml"] = content_types.replace(
+                "</Types>", f'<Override PartName="/xl/worksheets/sheet{sheet_id}.xml" '
+                f'ContentType="{CONTENT_TYPE}.worksheet+xml"/></Types>')
+        with ZipFile(output, "w", ZIP_DEFLATED) as archive:
+            for name in source.namelist():
+                if name not in updates:
+                    archive.writestr(ZipInfo(name), source.read(name), compress_type=ZIP_DEFLATED)
+            for name, content in updates.items():
+                archive.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
+    return output.getvalue()
+
+
 def collection_workbook(changes, mode, day):
     """Build deterministic XLSX bytes from the same validated JSON being published."""
     summary = [("Field", "Value"), ("Mode", mode), ("Madrid date", day)]
