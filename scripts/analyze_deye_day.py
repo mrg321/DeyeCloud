@@ -10,14 +10,14 @@ from time import monotonic
 
 if __package__:
     from .deye_history_quality import MADRID, day_bounds, numeric, sample_time
-    from .deye_private_store import GitHubPrivateStore
+    from .deye_private_store import GitHubPrivateStore, PrivateStoreError
     from .deye_tou import Hour, Period, comparison, model_limits, read_periods, simulate
     from .deye_workbook import (add_recommendation_sheet, add_retrospective_sheet,
                                 collection_workbook)
     from .recommend_deye import day_type, import_price, settings
 else:
     from deye_history_quality import MADRID, day_bounds, numeric, sample_time
-    from deye_private_store import GitHubPrivateStore
+    from deye_private_store import GitHubPrivateStore, PrivateStoreError
     from deye_tou import Hour, Period, comparison, model_limits, read_periods, simulate
     from deye_workbook import (add_recommendation_sheet, add_retrospective_sheet,
                                collection_workbook)
@@ -387,8 +387,11 @@ def main(argv=None):
                                    os.environ.get("DEYE_DATA_TOKEN"),
                                    public_repository=os.environ.get("GITHUB_REPOSITORY"))
         status = run(store, day, dry_run=dry_run)
+    except PrivateStoreError as error:
+        print(f"Retrospective analysis failed after {monotonic() - started:.1f} s: {error}")
+        return 1
     except Exception:
-        print(f"Retrospective analysis failed after {monotonic() - started:.1f} s.")
+        print(f"Retrospective analysis failed after {monotonic() - started:.1f} s. Private details suppressed.")
         return 1
     finally:
         if store is not None:
