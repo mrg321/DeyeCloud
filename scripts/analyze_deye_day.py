@@ -134,6 +134,51 @@ def issued_periods(report):
         return None
 
 
+def forecast_error(forecast, observed):
+    """Return signed observed-minus-forecast error fields when both exist."""
+    forecast_value, observed_value = numeric(forecast), numeric(observed)
+    if (forecast_value is None or forecast_value < 0 or observed_value is None
+            or observed_value < 0):
+        return {"forecast_kwh": None, "observed_kwh": observed_value,
+                "error_kwh": None, "error_pct": None}
+    error = observed_value - forecast_value
+    return {"forecast_kwh": forecast_value, "observed_kwh": observed_value,
+            "error_kwh": error,
+            "error_pct": error / forecast_value * 100 if forecast_value else None}
+
+
+def forecast_diagnostics(recommendation, observed, opening):
+    """Summarize saved forecast errors without requiring new source data."""
+    if not isinstance(recommendation, dict):
+        recommendation = {}
+    proposed = recommendation.get("recommendation")
+    weather = recommendation.get("forecast")
+    tou = recommendation.get("tou_simulation")
+    proposed = proposed if isinstance(proposed, dict) else {}
+    weather = weather if isinstance(weather, dict) else {}
+    tou = tou if isinstance(tou, dict) else {}
+    pv = forecast_error(proposed.get("forecast_pv_kwh", weather.get("pv_kwh")),
+                        observed.get("production_kwh"))
+    model_forecasts = {}
+    models = weather.get("models")
+    for model, values in (models.items() if isinstance(models, dict) else ()):
+        if isinstance(values, dict):
+            model_forecasts[model] = forecast_error(values.get("pv_kwh"),
+                                                      observed.get("production_kwh"))
+    midnight = numeric(tou.get("estimated_midnight_soc"))
+    if midnight is None or not 0 <= midnight <= 100:
+        midnight = None
+    return {
+        "pv": pv,
+        "consumption": forecast_error(proposed.get("expected_load_kwh"),
+                                       observed.get("consumption_kwh")),
+        "pv_by_model": model_forecasts,
+        "soc_initial": {"estimated_midnight_pct": midnight,
+                        "observed_opening_pct": opening,
+                        "error_points": opening - midnight if midnight is not None else None},
+    }
+
+
 def analyze_day(day, daily, intraday, snapshot, recommendation, config, *,
                 tariff_config_source="saved_recommendation", config_warning=None):
     if (daily.get("date") != str(day) or intraday.get("date") != str(day)
@@ -221,6 +266,7 @@ def analyze_day(day, daily, intraday, snapshot, recommendation, config, *,
         "optimizations": optimizations,
         "issues": [config_warning] if config_warning else [],
     }
+    result["forecast_diagnostics"] = forecast_diagnostics(recommendation, result["observed"], initial)
     if config_warning:
         result["status"] = "partial"
     for name, strategy in optimizations.items():
@@ -266,6 +312,31 @@ def issue_body(report):
     ]
     if report.get("issues"):
         lines.extend(["", "**Limitaciones:** " + ", ".join(report["issues"])])
+    diagnostics = report.get("forecast_diagnostics") or {}
+    if diagnostics:
+        lines.extend(["", "## Errores de previsión y SOC", "",
+                      "Error de energía = observado menos previsto.", "",
+                      "| Magnitud | Previsto | Observado | Error |", "|---|---:|---:|---:|"])
+        for key, label in (("pv", "Producción FV (kWh)"), ("consumption", "Consumo (kWh)")):
+            item = diagnostics.get(key) or {}
+            error, pct = item.get("error_kwh"), item.get("error_pct")
+            shown_error = (f"{error:+.3f} ({pct:+.1f}%)" if error is not None and pct is not None
+                           else f"{error:+.3f}" if error is not None else "no disponible")
+            forecast, actual = item.get("forecast_kwh"), item.get("observed_kwh")
+            lines.append(f"| {label} | {forecast if forecast is not None else 'no disponible'} | "
+                         f"{actual if actual is not None else 'no disponible'} | {shown_error} |")
+        soc = diagnostics.get("soc_initial") or {}
+        error = soc.get("error_points")
+        midnight, opening = soc.get("estimated_midnight_pct"), soc.get("observed_opening_pct")
+        lines.append(f"| SOC inicial (puntos %) | {midnight if midnight is not None else 'no disponible'} | "
+                     f"{opening if opening is not None else 'no disponible'} | "
+                     f"{f'{error:+.2f}' if error is not None else 'no disponible'} |")
+        for model, item in diagnostics.get("pv_by_model", {}).items():
+            error = item.get("error_kwh")
+            forecast, actual = item.get("forecast_kwh"), item.get("observed_kwh")
+            lines.append(f"| FV {model} (kWh) | {forecast if forecast is not None else 'no disponible'} | "
+                         f"{actual if actual is not None else 'no disponible'} | "
+                         f"{f'{error:+.3f}' if error is not None else 'no disponible'} |")
     lines.extend(["", "## Comparación de costes", "",
                   "Coste neto modelado (importación menos crédito por exportación); la diferencia es "
                   "óptimo menos propuesta, por lo que un valor negativo mejora la propuesta.",
