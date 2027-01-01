@@ -65,10 +65,12 @@ def source_data(day):
 
 def issued_report():
     periods = [Period(hour, 30, hour < 8, 3000).record() for hour in (0, 5, 8, 13, 17, 21)]
-    return {"date": str(DAY), "forecast": {"source": "fixture"},
-            "recommendation": {"decision": "hold", "confidence": "medium"},
+    return {"date": str(DAY), "forecast": {"source": "fixture", "pv_kwh": 8,
+            "models": {"fixture_model": {"pv_kwh": 9}}},
+            "recommendation": {"decision": "hold", "confidence": "medium",
+                "expected_load_kwh": 30, "forecast_pv_kwh": 7},
             "tou_simulation": {"decision_reason": "fixture", "confidence": "medium",
-                "current_soc": 50, "estimated_midnight_soc": 50,
+                "current_soc": 50, "estimated_midnight_soc": 45,
                 "revision_inputs": {"config": config()},
                 "strategies": {"full": {"periods": periods, "hours": [], "net_cost_eur": 1,
                     "objective_eur": 1, "peak_import_kwh": 0, "grid_charge_kwh": 0,
@@ -130,6 +132,11 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertIn("saving_vs_issued_eur", result["optimizations"]["unconstrained"])
         self.assertTrue(result["optimizations"]["tariff_aligned"]["feasible"])
         self.assertTrue(result["optimizations"]["unconstrained"]["feasible"])
+        diagnostics = result["forecast_diagnostics"]
+        self.assertAlmostEqual(diagnostics["pv"]["error_kwh"], -7)
+        self.assertAlmostEqual(diagnostics["consumption"]["error_kwh"], -6)
+        self.assertAlmostEqual(diagnostics["soc_initial"]["error_points"], 5)
+        self.assertAlmostEqual(diagnostics["pv_by_model"]["fixture_model"]["error_kwh"], -9)
 
         workbook = report_workbook(DAY, daily, intraday, issued_report(), result)
         repeated = add_retrospective_sheet(workbook, result)
@@ -147,6 +154,21 @@ class RetrospectiveTests(unittest.TestCase):
             self.assertIn(f"xl/worksheets/sheet{recommendation_id}.xml", archive.namelist())
             self.assertEqual(archive.read(f"xl/worksheets/sheet{recommendation_id}.xml"),
                              original.read(f"xl/worksheets/sheet{recommendation_id}.xml"))
+            retrospective_id = next(sheet.get("sheetId") for sheet in sheets
+                                     if sheet.get("name") == "Retrospective")
+            content = archive.read(f"xl/worksheets/sheet{retrospective_id}.xml")
+            self.assertIn(b"PV production", content)
+            self.assertIn(b"Error (percentage points)", content)
+
+    def test_forecast_diagnostics_tolerate_missing_recommendation_fields(self):
+        daily, intraday = source_data(DAY)
+        result = analyze_day(DAY, daily, intraday, snapshot(DAY - timedelta(days=1)),
+                             None, config())
+        diagnostics = result["forecast_diagnostics"]
+        self.assertIsNone(diagnostics["pv"]["forecast_kwh"])
+        self.assertIsNone(diagnostics["consumption"]["error_kwh"])
+        self.assertIsNone(diagnostics["soc_initial"]["estimated_midnight_pct"])
+        self.assertAlmostEqual(diagnostics["soc_initial"]["observed_opening_pct"], 50)
 
     def test_daily_run_updates_the_same_private_issue_and_report(self):
         daily, intraday = source_data(DAY)
@@ -174,6 +196,7 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertEqual(store.issue["title"], f"Deye retrospective optimization · {DAY}")
         self.assertIn(f"reports/closed/{DAY}.xlsx", store.entries)
         self.assertIn("Sin alineación tarifaria", store.issue["body"])
+        self.assertIn("Errores de previsión y SOC", store.issue["body"])
 
 
 if __name__ == "__main__":

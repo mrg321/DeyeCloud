@@ -186,6 +186,22 @@ def retrospective_rows(report):
         ("Issue URL", report.get("issue_url")),
         ("Issues", ", ".join(report.get("issues", []))),
     ]
+    diagnostics = report.get("forecast_diagnostics") or {}
+    if diagnostics:
+        rows.extend([(), ("Forecast error summary",),
+                     ("Metric", "Forecast (kWh)", "Observed (kWh)", "Error (kWh)", "Error (%)")])
+        for key, label in (("pv", "PV production"), ("consumption", "Household consumption")):
+            item = diagnostics.get(key) or {}
+            rows.append((label, item.get("forecast_kwh"), item.get("observed_kwh"),
+                         item.get("error_kwh"), item.get("error_pct")))
+        for model, item in diagnostics.get("pv_by_model", {}).items():
+            rows.append((f"PV production ({model})", item.get("forecast_kwh"),
+                         item.get("observed_kwh"), item.get("error_kwh"), item.get("error_pct")))
+        soc = diagnostics.get("soc_initial") or {}
+        rows.extend([("Initial SOC estimate", "Estimated midnight (%)", "Observed opening (%)",
+                      "Error (percentage points)"),
+                     ("", soc.get("estimated_midnight_pct"), soc.get("observed_opening_pct"),
+                      soc.get("error_points"))])
     for name, strategy in report.get("optimizations", {}).items():
         optimum = strategy["optimal"]
         rows.extend([

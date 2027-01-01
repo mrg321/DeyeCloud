@@ -112,6 +112,8 @@ El proceso actualiza un issue por fecha y guarda el resultado como
 recomendación TOU guardada de seis periodos, calcula los dos óptimos pero marca
 la comparación con la recomendación como no disponible.
 
+La retrospectiva incluye `forecast_diagnostics`: errores de FV y consumo (observado menos previsto, kWh y porcentaje), errores de FV por modelo meteorologico y sesgo del SOC estimado a medianoche frente al SOC de apertura medido. Las previsiones ausentes se representan como `null`; lectores antiguos pueden ignorar esta seccion opcional. El issue y la pestana `Retrospective` muestran el resumen sin copiar muestras adicionales.
+
 Los issues contienen telemetría y se crean exclusivamente en el repositorio
 privado `DeyeCloud-data`. La GitHub App/token debe tener `Contents: write` e
 `Issues: write` en ese repositorio. La feature permanece desactivada hasta
